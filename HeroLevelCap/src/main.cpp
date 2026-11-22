@@ -50,9 +50,8 @@ void OnAttach(HMODULE self)
 BOOL APIENTRY DllMain(HMODULE a_hModule, DWORD a_reason, LPVOID)
 {
     if (a_reason == DLL_PROCESS_ATTACH) {
-#ifndef NDEBUG
-        while (!::IsDebuggerPresent()) ::Sleep(100);
-#endif
+        // 严禁在这里等待调试器：releasedbg 构建没有定义 NDEBUG，玩家机器上没有调试器时
+        // 这个循环会让 LoadLibraryW 永久阻塞在 DllMain，加载界面卡死并被判定为闪退。
         dku::Logger::Init(Plugin::NAME, std::to_string(Plugin::Version));
         INFO("game type: {}", dku::Hook::GetProcessName(::GetCurrentProcessId()));
 
