@@ -37,10 +37,12 @@ constexpr std::array<std::uint8_t, 5> kClampPatch{ 0x8B, 0xD0, 0x90, 0x90, 0x90 
 //   FF C3           inc ebx
 //   83 FB 07        cmp ebx,7        <- 只加载 lvl0..lvl6
 //   0F 82 ...       jb  循环开头
-// 把边界改成 kIconBoundValue，才会去加载 lvl7 及以上的 PNG。
+// 把边界改成实际存在的最高图标 +1，才会去加载 lvl7 及以上的 PNG。
+// 只加载真实存在的图（仓库预装到 lvl10）；不请求 lvl11..20 那些不存在的资源，
+// 避免向资源管理器塞无效请求（与玩家调大 max_resource_entries 后的崩溃相关）。
 constexpr std::array<std::uint8_t, 7> kIconLoopPattern{ 0xFF, 0xC3, 0x83, 0xFB, 0x07, 0x0F, 0x82 };
 constexpr std::size_t kIconBoundOffset = 4;  // cmp 的 imm8
-constexpr std::uint8_t kIconBoundValue = static_cast<std::uint8_t>(kMaxCap + 1);
+constexpr std::uint8_t kIconBoundValue = 11;  // lvl0..lvl10（当前预装范围）
 
 // 名册卡片底图加载循环（62DB90 内，紧跟在 res%d 拼名之后）：
 //   FF C3           inc ebx
@@ -52,6 +54,7 @@ constexpr std::array<std::uint8_t, 9> kRosterLoopPattern{
     0xFF, 0xC3, 0x83, 0xFB, 0x07, 0x7C, 0xB0, 0x48, 0x8D,
 };
 constexpr std::size_t kRosterBoundOffset = 4;  // cmp 的 imm8
+constexpr std::uint8_t kRosterBoundValue = 21;  // res1..res20（当前预装范围）
 
 // OnRaidFinish 里的等级变化判断：
 //   3B FE           cmp edi,esi     (edi=加xp前等级, esi=加xp后等级)
@@ -374,8 +377,9 @@ bool Install(const CapMap& caps)
 
     dku::Hook::WriteData(clampSite + kClampOffset, kClampPatch.data(), kClampPatch.size());
     const std::uint8_t iconBound = kIconBoundValue;
+    const std::uint8_t rosterBound = kRosterBoundValue;
     dku::Hook::WriteData(iconSite + kIconBoundOffset, &iconBound, 1);
-    dku::Hook::WriteData(rosterSite + kRosterBoundOffset, &iconBound, 1);
+    dku::Hook::WriteData(rosterSite + kRosterBoundOffset, &rosterBound, 1);
     dku::Hook::WriteData(changeSite + kLevelChangeJumpOffset,
         kLevelChangePatch.data(), kLevelChangePatch.size());
     ::FlushInstructionCache(::GetCurrentProcess(), clampSite + kClampOffset, kClampPatch.size());
@@ -386,7 +390,7 @@ bool Install(const CapMap& caps)
     const bool clampVerified = std::memcmp(clampSite + kClampOffset,
         kClampPatch.data(), kClampPatch.size()) == 0;
     const bool iconVerified = iconSite[kIconBoundOffset] == iconBound;
-    const bool rosterVerified = rosterSite[kRosterBoundOffset] == iconBound;
+    const bool rosterVerified = rosterSite[kRosterBoundOffset] == rosterBound;
     const bool changeVerified = std::memcmp(changeSite + kLevelChangeJumpOffset,
         kLevelChangePatch.data(), kLevelChangePatch.size()) == 0;
     if (!clampVerified) WARN("V5 XP clamp writeback mismatch; level cap may stay at 6");
@@ -394,9 +398,9 @@ bool Install(const CapMap& caps)
     if (!rosterVerified) WARN("V9 roster res loop writeback mismatch; level 7+ 名册底图可能越界");
     if (!changeVerified) WARN("V8 level-change jump writeback mismatch; skill/UI refresh may be skipped");
 
-    INFO("installed: GetResolveLevel +{:X}, XP clamp +{:X} (writeback={}), icon loop +{:X} (bound={}, writeback={}), roster res loop +{:X} (writeback={}), level-change +{:X} (writeback={}), maxCap={}, thresholds={}",
+    INFO("installed: GetResolveLevel +{:X}, XP clamp +{:X} (writeback={}), icon loop +{:X} (bound={}, writeback={}), roster res loop +{:X} (bound={}, writeback={}), level-change +{:X} (writeback={}), maxCap={}, thresholds={}",
         levelRva, clampRva, clampVerified, iconSite - textPtr + (text - base), iconBound,
-        iconVerified, rosterSite - textPtr + (text - base), rosterVerified,
+        iconVerified, rosterSite - textPtr + (text - base), rosterBound, rosterVerified,
         changeSite - textPtr + (text - base) + kLevelChangeJumpOffset,
         changeVerified, maxCap, g_thresholds.size());
     return true;

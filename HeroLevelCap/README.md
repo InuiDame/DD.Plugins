@@ -70,10 +70,11 @@ glow 图沿用原版 4/5/6 级的做法（全透明 64×64），高段不需要�
 
 > **已处理 [静态+代码]**：`UI::CampaignAssets::Load`（RVA `7BB9B0`）加载这两组图标的循环
 > 原本是 `inc ebx; cmp ebx,7`（RVA `7BDF6C`），只会加载 `lvl0`–`lvl6`。**仅仅把 `lvl7.png`
-> 放进目录不会让游戏加载它**。本插件会把这个边界改成 21（对应 `kMaxCap=20`），
-> 从而加载 `lvl0`–`lvl20`；缺失的 PNG 会被游戏当作无效句柄跳过，不会崩溃。
-> 需要为实际开放的等级补齐上面两张图。日志出现
-> `icon loop +7BDF6C (bound=21, writeback=true)` 才说明这个补丁装上了。
+> 放进目录不会让游戏加载它**。本插件会把这个边界改成 11，加载当前预装的
+> `lvl0`–`lvl10`（生成器可扩到更高等级，边界随之调整）。**边界只覆盖真实存在的图**，
+> 不向资源管理器请求 lvl11+ 那些不存在的资源——这在玩家调大 `max_resource_entries`
+> 装大量 MOD 时是崩溃诱因之一（见 4.4）。日志出现
+> `icon loop +7BDF6C (bound=11, writeback=true)` 才说明这个补丁装上了。
 
 把 PNG 放进目录后需要重启游戏才会重新加载资源。
 
@@ -129,7 +130,7 @@ ImageBase `0x140000000`。以下为 RVA，**离线版不同，靠特征码定位
 | `62DB90` | 名册卡片资产构建；`62EFD3` 拼 `campaign/town/roster/rosterelement_res%d.png` |
 | `62F01B` | 该资产的加载循环 `inc ebx; cmp ebx,7; jl`，本插件改成 `cmp ebx,21` |
 | `7BB9B0` | `UI::CampaignAssets::Load`，加载等级徽章贴图 |
-| `7BDF6C` | 图标加载循环的 `inc ebx; cmp ebx,7`，本插件改成 `cmp ebx,21` |
+| `7BDF6C` | 图标加载循环的 `inc ebx; cmp ebx,7`，本插件改成 `cmp ebx,11`（lvl0–lvl10） |
 
 注：`Actor+0x137C` 不是等级字段（实测自定义职业该值为 37），不要据此找缓存等级；
 存档里也没有独立的 `resolveLevel`，等级完全由 XP 实时算出。
@@ -206,25 +207,35 @@ detour 里的 XP 回写（`Hero+0x1328`）是安全的：写前用虚表槽 `0x1
 继续补项（每级 +12），表长决定 UI 能算到的最大等级。
 
 
-### 4.4 玩家报告的两次"加载闪退"真相（都不是等级补丁本身）
+### 4.4 玩家报告的"加载闪退"与 loader lock 教训
 
-玩家先后两次报告"加载闪退"，追查后确认根因都在本插件之外，记录以免误判：
+玩家多次报告"加载闪退"，根因与教训记录如下，避免重犯：
 
-1. **第一次**：`DllMain` 里的开发期死循环
+1. **第一次（真·DLL bug）**：`DllMain` 里的开发期死循环
    `#ifndef NDEBUG while(!IsDebuggerPresent()) Sleep(100);`。
    `releasedbg` 构建没定义 `NDEBUG`，循环被编进发布 DLL；玩家机器无调试器时
    `LoadLibraryW` 永久阻塞，加载器日志停在"强制加载前置 DLL -> hero_level_cap.dll"。
    已删除该循环（提交 `132c8b5`）。其他预装插件的同类循环在正式构建里被裁掉，不受影响。
 
-2. **第二次**：玩家为了装更多 MOD，改大了
-   `shared/resource_manager.setup` 里的 `max_resource_entries`（默认 **2097152**）。
-   改大后资源管理器初始化失败，游戏在启动后约 1 秒崩溃，`app.log` 停在
-   `Post-crash check saved timestamp`。改回默认值即可正常启动。
-   **本插件不改这个文件，也不依赖它的具体数值。**
+2. **第二次（资源数 + loader lock 叠加）**：玩家为装更多 MOD，把
+   `shared/resource_manager.setup` 的 `max_resource_entries` 从默认 **2097152** 调大。
+   现象是"单独调大不崩、单独装 DLL 不崩、两者叠加才崩"。根因是本插件此前在
+   `DllMain`（持有 loader lock）里做重活：`LoadRules` 用 `recursive_directory_iterator`
+   递归扫描整个 `mods/` + `workshop/` 目录读 info。装很多 MOD 的玩家目录巨大，
+   扫描长时间霸占 loader lock，与游戏启动期的资源加载线程（同样要加载 DLL）冲突而崩溃。
+   默认配置下 MOD 少、扫描快，所以不触发——这正是"叠加才崩"的原因。
+
+   **修复**：`DllMain` 只保留 `Logger::Init` / `DisableThreadLibraryCalls` / `CreateThread`，
+   把 `LoadRules`、`AllocTrampoline`、`Install`（文件扫描 + 代码补丁）全部移到工作线程，
+   DllMain 返回后（loader lock 已释放）才执行。同时把等级图标加载边界从写死的 21
+   收到实际预装范围 11（`lvl0..lvl10`），不再向资源管理器请求 lvl11..20 那些不存在的图。
+
+   **现在 DLL 不依赖 `max_resource_entries` 的具体数值**，`resource_manager.setup`
+   可以按需调大以装更多 MOD。
 
 判断方法：`app.log` 能写出几十行说明 DLL 早已加载成功（DLL 在写第一行日志前就注入），
-所以"日志停在第 35 行"不是加载器/DLL 的问题，而是游戏自身初始化阶段的崩溃。
-真崩溃请优先看 Windows 事件查看器的异常模块与异常码。
+所以"日志停在第 35 行"不是加载器死循环，而是游戏自身初始化/资源加载阶段的问题。
+真正定位要看 Windows 事件查看器的异常模块与异常码。
 
 ---
 
@@ -306,7 +317,7 @@ detour 里的 XP 回写（`Hero+0x1328`）是安全的：写前用虚表槽 `0x1
 - **尚未做加载自检与实机验收**：没有在游戏进程里验证 detour 命中、职业 id 读取、
   升级到 7 级以上、以及其他插件共存。不要把它当成已实机验证的功能。
 - 仅适配上述 SHA1 的 Steam 版 exe；游戏更新后校验会主动拒绝安装。
-- 等级图标循环已 patch 到加载 `lvl0`–`lvl20`，但只在你补齐对应 PNG 时才有图；缺图的等级仍会显示异常。
+- 等级图标循环已 patch 到加载 `lvl0`–`lvl10`（与预装图一致）；开放更高等级需补图并把边界一并调大。
 - 覆盖的是 `Roster::System::OnRaidFinish` 的 XP 路径；其他直接改写 XP 的途径（存档编辑器等）不受本插件限制。
 - 与同样 hook `5D8B70` 或改 `587764` 附近的插件冲突；当前 `knowledge/dd1/hooks.md` 清单中没有。
 

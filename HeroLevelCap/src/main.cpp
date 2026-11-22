@@ -42,7 +42,20 @@ void OnAttach(HMODULE self)
         INFO("no level_cap blocks found; default cap is {}", HeroLevelCap::kDefaultCap);
     }
 
+    // trampoline 分配也移到工作线程：DllMain 里持有 loader lock 时做 VirtualAlloc +
+    // 代码补丁 + 递归文件扫描，MOD 多时会长时间霸占 loader lock，与游戏启动期的
+    // 资源加载线程（加载 DLL）冲突，表现为"装了很多 MOD + 装本 DLL"才崩。
+    dku::Hook::Trampoline::AllocTrampoline(1 << 6);
     HeroLevelCap::Hooks::Install(caps);
+}
+
+// 工作线程：DllMain 返回后才真正开始跑，此时 loader lock 已释放。
+// 只短暂让出，尽早装上补丁（等级是实时算的，晚装不影响最终显示；但越早越稳妥）。
+DWORD WINAPI InitWorker(LPVOID a_param)
+{
+    ::Sleep(50);
+    OnAttach(static_cast<HMODULE>(a_param));
+    return 0;
 }
 
 }  // namespace
@@ -50,15 +63,14 @@ void OnAttach(HMODULE self)
 BOOL APIENTRY DllMain(HMODULE a_hModule, DWORD a_reason, LPVOID)
 {
     if (a_reason == DLL_PROCESS_ATTACH) {
-        // 严禁在这里等待调试器：releasedbg 构建没有定义 NDEBUG，玩家机器上没有调试器时
-        // 这个循环会让 LoadLibraryW 永久阻塞在 DllMain，加载界面卡死并被判定为闪退。
+        // 严格只做不需 loader lock 的最小操作。所有重活（递归扫描 MOD 目录、读 info、
+        // 分配 trampoline、打代码补丁）全部交给工作线程，避免长时间持有 loader lock。
+        // 另：绝不能在这里等调试器——releasedbg 没定义 NDEBUG 时会卡死 LoadLibraryW。
         dku::Logger::Init(Plugin::NAME, std::to_string(Plugin::Version));
         INFO("game type: {}", dku::Hook::GetProcessName(::GetCurrentProcessId()));
 
         ::DisableThreadLibraryCalls(a_hModule);
-        dku::Hook::Trampoline::AllocTrampoline(1 << 6);
-
-        OnAttach(a_hModule);
+        ::CreateThread(nullptr, 0, InitWorker, a_hModule, 0, nullptr);
     }
     return TRUE;
 }
