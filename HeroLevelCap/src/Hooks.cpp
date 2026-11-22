@@ -30,6 +30,8 @@ constexpr std::array<std::uint8_t, 21> kClampPattern{
 };
 constexpr std::size_t kClampOffset = 9;  // 3B C2 在特征码里的位置
 constexpr std::array<std::uint8_t, 5> kExpectedClamp{ 0x3B, 0xC2, 0x0F, 0x42, 0xD0 };
+// mov edx,eax + 3 NOP：XP 不再被 48 截断，等级由本插件按职业上限计算。
+constexpr std::array<std::uint8_t, 5> kClampPatch{ 0x8B, 0xD0, 0x90, 0x90, 0x90 };
 
 // UI::CampaignAssets::Load（7BB9B0）里等级图标加载循环：
 //   FF C3           inc ebx
@@ -85,6 +87,7 @@ std::vector<std::uint32_t> g_thresholds;
 std::atomic<std::uint64_t> g_hits{ 0 };
 std::atomic<std::uint64_t> g_clamped{ 0 };
 std::atomic<std::uint64_t> g_aboveVanilla{ 0 };
+std::atomic<std::uint64_t> g_xpLimited{ 0 };
 
 // DllMain 时游戏还没加载 roster.variables.json，阈值表要等第一次调用时再取。
 std::once_flag g_thresholdOnce;
@@ -204,12 +207,32 @@ void RecordCaller()
     INFO("caller of GetResolveLevel: +{:X}", rva);
 }
 
-// 注意：这里绝不在运行时写游戏对象内存。GetResolveLevel 会被通用 thunk（4849C0）用
-// 任意 Actor 子类（敌人、随从同样继承 Actor 并实现这个虚函数）的 this 调用，虚表槽
-// 0x168 对它们全部指向同一个函数，靠槽位无法区分英雄。往非英雄对象 +0x1328 写 4 字节
-// 会破坏堆，症状就是读档/进城时随机闪退。此前一版正是这么崩的。
-// "满级后经验不再增长"改由游戏原生的 XP clamp 完成：clamp 把 XP 封顶到阈值表最后一项
-// （数据表已补到 8 项、末项 60），不做直通 patch，XP 到 60 后自然停止。
+bool WriteActorXp(void* self, std::uint32_t xp)
+{
+    __try {
+        auto* actor = static_cast<std::uint8_t*>(self);
+        *reinterpret_cast<std::uint32_t*>(actor + kOffActorXp) = xp;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// 确认 self 真的是实现了 GetResolveLevel 的角色对象：虚表 +0x168 槽必须指向同一个函数。
+// GetResolveLevel 会被通用 thunk（4849C0: mov rax,[rcx]; call [rax+0x168]）调用，
+// this 不保证是 Hero；只有这个槽对得上，才能在 +0x1328 上安全写 4 字节。
+bool IsActorObject(const void* self)
+{
+    __try {
+        const auto* vt = *reinterpret_cast<const std::uint8_t* const*>(self);
+        if (!vt || !g_levelSite) return false;
+        const auto slot = *reinterpret_cast<const std::uintptr_t*>(vt + kHeroVtableSlotGetLevel);
+        return slot == g_levelSite;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 float GetLevelDetour(void* self)
 {
     const std::uint64_t hit = ++g_hits;
@@ -226,6 +249,25 @@ float GetLevelDetour(void* self)
 
     EnsureLiveThresholds();
     const int cap = haveId ? CapForClass(g_caps, id) : kDefaultCap;
+
+    // 满级后 XP 不再增长（与原版满级行为一致）。
+    // 原版由 OnRaidFinish 的 cmovb 把 XP 截断到"阈值表最后一项"，而本插件要按职业上限截断，
+    // 只靠改表做不到（表是全局的），所以在这里把超额 XP 回写为该职业上限对应的阈值。
+    // 写之前必须确认对象真的是角色对象：GetResolveLevel 会被通用 thunk（4849C0）调用，
+    // this 不保证是 Hero，往非角色对象 +0x1328 写 4 字节会破坏堆（上次闪退的教训之一）。
+    // 校验方式：对象虚表 + 0x168 槽必须指向同一个 GetResolveLevel。
+    const std::size_t capIndex = static_cast<std::size_t>(std::clamp(cap, kMinCap, kMaxCap));
+    if (capIndex < g_thresholds.size() && xp > g_thresholds[capIndex]
+        && xp <= kXpSanityLimit && IsActorObject(self)) {
+        const std::uint32_t limited = g_thresholds[capIndex];
+        if (WriteActorXp(self, limited)) {
+            if (++g_xpLimited <= 16) {
+                INFO("xp capped at class limit: class={} {} -> {} (cap={})",
+                    haveId ? id : "?", xp, limited, cap);
+            }
+            xp = limited;
+        }
+    }
 
     // 极端 XP 不参与插值，直接按上限返回，避免减法/索引在异常存档下回绕。
     const float level = xp > kXpSanityLimit
@@ -330,27 +372,30 @@ bool Install(const CapMap& caps)
         return false;
     }
 
-    // 不 patch XP clamp：保留原生 cmovb，让游戏自己把 XP 封顶到阈值表最后一项（当前 60）。
-    // 满级后经验不再增长由原生 clamp 完成，无需在运行时写任何游戏对象内存。
+    dku::Hook::WriteData(clampSite + kClampOffset, kClampPatch.data(), kClampPatch.size());
     const std::uint8_t iconBound = kIconBoundValue;
     dku::Hook::WriteData(iconSite + kIconBoundOffset, &iconBound, 1);
     dku::Hook::WriteData(rosterSite + kRosterBoundOffset, &iconBound, 1);
     dku::Hook::WriteData(changeSite + kLevelChangeJumpOffset,
         kLevelChangePatch.data(), kLevelChangePatch.size());
+    ::FlushInstructionCache(::GetCurrentProcess(), clampSite + kClampOffset, kClampPatch.size());
     ::FlushInstructionCache(::GetCurrentProcess(), iconSite + kIconBoundOffset, 1);
     ::FlushInstructionCache(::GetCurrentProcess(), rosterSite + kRosterBoundOffset, 1);
     ::FlushInstructionCache(::GetCurrentProcess(), changeSite + kLevelChangeJumpOffset,
         kLevelChangePatch.size());
+    const bool clampVerified = std::memcmp(clampSite + kClampOffset,
+        kClampPatch.data(), kClampPatch.size()) == 0;
     const bool iconVerified = iconSite[kIconBoundOffset] == iconBound;
     const bool rosterVerified = rosterSite[kRosterBoundOffset] == iconBound;
     const bool changeVerified = std::memcmp(changeSite + kLevelChangeJumpOffset,
         kLevelChangePatch.data(), kLevelChangePatch.size()) == 0;
+    if (!clampVerified) WARN("V5 XP clamp writeback mismatch; level cap may stay at 6");
     if (!iconVerified) WARN("V6 icon loop writeback mismatch; level 7+ icons may not load");
     if (!rosterVerified) WARN("V9 roster res loop writeback mismatch; level 7+ 名册底图可能越界");
     if (!changeVerified) WARN("V8 level-change jump writeback mismatch; skill/UI refresh may be skipped");
 
-    INFO("installed: GetResolveLevel +{:X}, XP clamp NATIVE +{:X} (untouched), icon loop +{:X} (bound={}, writeback={}), roster res loop +{:X} (writeback={}), level-change +{:X} (writeback={}), maxCap={}, thresholds={}",
-        levelRva, clampRva, iconSite - textPtr + (text - base), iconBound,
+    INFO("installed: GetResolveLevel +{:X}, XP clamp +{:X} (writeback={}), icon loop +{:X} (bound={}, writeback={}), roster res loop +{:X} (writeback={}), level-change +{:X} (writeback={}), maxCap={}, thresholds={}",
+        levelRva, clampRva, clampVerified, iconSite - textPtr + (text - base), iconBound,
         iconVerified, rosterSite - textPtr + (text - base), rosterVerified,
         changeSite - textPtr + (text - base) + kLevelChangeJumpOffset,
         changeVerified, maxCap, g_thresholds.size());
