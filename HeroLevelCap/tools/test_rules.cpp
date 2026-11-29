@@ -128,7 +128,34 @@ int main()
         CHECK(ComputeLevel(30, t, 6) == 4.5f);
     }
 
-    Section("5. inline class id read");
+    // 只读方案：XP 封顶由游戏原生 clamp 完成，detour 只截断"返回的等级"。
+    // 这里验证两种数据表状态下都不会越界/回绕；不验证运行时是否写游戏对象（离线做不到）。
+    Section("5. read-only cap under native XP clamp");
+    {
+        // MOD 数据未加载：游戏运行时表是原版 7 项，原生 clamp 把 XP 封顶到 48。
+        // 插件按 maxCap=7 外推成 8 项；48 对应第 6 级，cap=7 时安全停在 6，不会越界。
+        const auto t = BuildThresholds(kVanillaThresholds, 7, 7);
+        CHECK(t.size() == 8);
+        CHECK(ComputeLevel(48, t, 7) == 6.0f);
+        CHECK(ComputeLevel(60, t, 7) == 7.0f);
+        CHECK(ComputeLevel(48, t, 6) == 6.0f);  // 默认 6 级职业不被外推抬高
+    }
+    {
+        // MOD 数据已加载：游戏表 8 项（末项 60），原生 clamp 封顶到 60。
+        const std::uint32_t live[] = { 0, 2, 8, 14, 24, 36, 48, 60 };
+        const auto t = BuildThresholds(live, 8, 7);
+        CHECK(t.size() == 8);
+        CHECK(ComputeLevel(60, t, 7) == 7.0f);
+        CHECK(ComputeLevel(60, t, 6) == 6.0f);
+    }
+    {
+        // 异常存档的大 XP：原生 clamp 之外再加一层保护，按职业上限返回，不参与插值。
+        const auto t = BuildThresholds(kVanillaThresholds, 7, 7);
+        CHECK(ComputeLevel(1'000'001u, t, 7) == 7.0f);
+        CHECK(ComputeLevel(0xFFFFFFFFu, t, 6) == 6.0f);
+    }
+
+    Section("6. inline class id read");
     {
         char source[64] = {};
         std::memcpy(source, "highwayman", 11);

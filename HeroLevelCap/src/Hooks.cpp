@@ -20,18 +20,20 @@ constexpr std::array<std::uint8_t, 17> kGetLevelPattern{
 };
 constexpr std::array<std::uint8_t, 6> kStolenBytes{ 0x40, 0x57, 0x48, 0x83, 0xEC, 0x30 };
 
-// Roster::System::OnRaidFinish 里的 XP 封顶：
+// Roster::System::OnRaidFinish 里的 XP 封顶（只用于同一性校验，绝不修改）：
 //   3B C2           cmp eax,edx        (edx = 阈值表最后一项)
 //   0F 42 D0        cmovb edx,eax
 //   89 91 30 13 00 00                  mov [rcx+1330h],edx
+// 保留游戏原生的 cmovb：XP 封顶完全交给游戏自己的阈值表（数据覆盖把它补到 8 项、
+// 末项 60）。绝不能把它改成直通——那样 XP 会无限增长，只能靠 detour 回写 Hero+0x1328
+// 来封顶，而 GetResolveLevel 会被通用 thunk 用任意 Actor 子类的 this 调用，
+// 往非 Hero 对象写就是堆破坏、读档闪退。详见 README §4.2/§4.3。
 constexpr std::array<std::uint8_t, 21> kClampPattern{
     0x49, 0x8B, 0x0E, 0x8B, 0x81, 0x30, 0x13, 0x00, 0x00, 0x3B, 0xC2,
     0x0F, 0x42, 0xD0, 0x89, 0x91, 0x30, 0x13, 0x00, 0x00, 0x49,
 };
 constexpr std::size_t kClampOffset = 9;  // 3B C2 在特征码里的位置
 constexpr std::array<std::uint8_t, 5> kExpectedClamp{ 0x3B, 0xC2, 0x0F, 0x42, 0xD0 };
-// mov edx,eax + 3 NOP：XP 不再被 48 截断，等级由本插件按职业上限计算。
-constexpr std::array<std::uint8_t, 5> kClampPatch{ 0x8B, 0xD0, 0x90, 0x90, 0x90 };
 
 // UI::CampaignAssets::Load（7BB9B0）里等级图标加载循环：
 //   FF C3           inc ebx
@@ -59,15 +61,34 @@ constexpr std::uint8_t kRosterBoundValue = 21;  // res1..res20（当前预装范
 // OnRaidFinish 里的等级变化判断：
 //   3B FE           cmp edi,esi     (edi=加xp前等级, esi=加xp后等级)
 //   0F 84 A0 01 00 00              je 58792C  (相等就跳过技能刷新/等级条更新)
-// 原版靠"整数等级变化"触发升级刷新。装了本插件后，英雄在达到上限后 XP 继续增长，
-// GetResolveLevel 两次都返回同一上限值（例如 7），游戏会认为等级没变而跳过刷新，
-// 导致等级条和技能永远停在旧状态。把这些 je 改成 NOP，让升级刷新每次都执行；
+// 原版靠"整数等级变化"触发升级刷新。本插件把等级按职业上限截断后，XP 封顶到表末项时
+// 加经验前后可能返回同一个值（职业上限低于表能表达的最高等级时尤其明显），游戏会
+// 误判"等级没变"而跳过技能解锁与等级条刷新。把这些 je 改成 NOP，让刷新每次都执行；
 // RefreshSkills(5D4950) 和 HeroLogItem 写入都是幂等的，重复执行无副作用。
+// 这是安装阶段的游戏代码补丁，不写任何游戏对象内存。
 constexpr std::array<std::uint8_t, 10> kLevelChangePattern{
     0x3B, 0xFE, 0x0F, 0x84, 0xA0, 0x01, 0x00, 0x00, 0x49, 0x8B,
 };
 constexpr std::size_t kLevelChangeJumpOffset = 2;  // 0F 84 在特征码里的位置
 constexpr std::array<std::uint8_t, 6> kLevelChangePatch{ 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 };
+
+// 加权随机选择（4D6340，遭遇/掉落表 "entries"/"chances"）里的等级上界过滤：
+//   8B 47 48           mov eax,[rdi+0x48]      ; 请求等级
+//   3B 44 11 4C        cmp eax,[entry+0x4c]    ; min_level
+//   72 0B              jb  no_match
+//   3B 44 11 50        cmp eax,[entry+0x50]    ; max_level（原版 6）
+//   77 05              ja  no_match            <- 等级>max 就跳过这条 entry
+// 等级被提到 7 后，所有 entry 的 max_level=6 全被跳过，entries/chances 都空，
+// 函数末尾 entries[size-1] 变成 entries[-1] 越界读 -> 0xC0000005，进地牢必崩。
+// 把这个 ja 改成 NOP：只保留 min_level 下界过滤，等级超过 max 的 entry 也参与，
+// 高等级英雄按满级 entry 处理（原版满级 6 的行为）。6 级及以下不受影响。
+constexpr std::array<std::uint8_t, 17> kLootLevelPattern{
+    0x8B, 0x47, 0x48, 0x3B, 0x44, 0x11, 0x4C, 0x72, 0x0B,
+    0x3B, 0x44, 0x11, 0x50, 0x77, 0x05, 0x41, 0xB0,
+};
+constexpr std::size_t kLootJaOffset = 13;  // 77 05 在特征码里的位置
+constexpr std::array<std::uint8_t, 2> kLootJaPatch{ 0x90, 0x90 };
+constexpr std::array<std::uint8_t, 2> kLootJaExpected{ 0x77, 0x05 };
 
 // 运行时地址（RVA）
 constexpr std::uintptr_t kRvaRosterVariables = 0x118E0B8;  // 指针 -> vector<uint32>（阈值表）
@@ -90,12 +111,10 @@ std::vector<std::uint32_t> g_thresholds;
 std::atomic<std::uint64_t> g_hits{ 0 };
 std::atomic<std::uint64_t> g_clamped{ 0 };
 std::atomic<std::uint64_t> g_aboveVanilla{ 0 };
-std::atomic<std::uint64_t> g_xpLimited{ 0 };
 
 // DllMain 时游戏还没加载 roster.variables.json，阈值表要等第一次调用时再取。
 std::once_flag g_thresholdOnce;
 std::uintptr_t g_moduleBase = 0;
-std::uintptr_t g_levelSite = 0;  // Actor::GetResolveLevel 绝对地址，用于确认对象类型
 int g_maxCap = kDefaultCap;
 
 std::uint8_t* FindUnique(const std::uint8_t* text, std::size_t size,
@@ -210,32 +229,12 @@ void RecordCaller()
     INFO("caller of GetResolveLevel: +{:X}", rva);
 }
 
-bool WriteActorXp(void* self, std::uint32_t xp)
-{
-    __try {
-        auto* actor = static_cast<std::uint8_t*>(self);
-        *reinterpret_cast<std::uint32_t*>(actor + kOffActorXp) = xp;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-// 确认 self 真的是实现了 GetResolveLevel 的角色对象：虚表 +0x168 槽必须指向同一个函数。
-// GetResolveLevel 会被通用 thunk（4849C0: mov rax,[rcx]; call [rax+0x168]）调用，
-// this 不保证是 Hero；只有这个槽对得上，才能在 +0x1328 上安全写 4 字节。
-bool IsActorObject(const void* self)
-{
-    __try {
-        const auto* vt = *reinterpret_cast<const std::uint8_t* const*>(self);
-        if (!vt || !g_levelSite) return false;
-        const auto slot = *reinterpret_cast<const std::uintptr_t*>(vt + kHeroVtableSlotGetLevel);
-        return slot == g_levelSite;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
+// 注意：detour 绝不在运行时写游戏对象内存。GetResolveLevel 会被通用 thunk（4849C0）
+// 用任意 Actor 子类（敌人、随从同样继承 Actor 并实现这个虚函数）的 this 调用，
+// 虚表槽 0x168 对它们全部指向同一个函数，靠槽位无法区分英雄。此前一版在
+// "槽位对得上"时往 self+0x1328 写 4 字节，命中非英雄对象就是堆破坏，症状是
+// 读档/进城时闪退。"满级后经验不再增长"改由游戏原生的 XP clamp 完成：保留
+// cmovb，XP 封顶到阈值表最后一项（数据表已补到 8 项、末项 60），不做直通 patch。
 float GetLevelDetour(void* self)
 {
     const std::uint64_t hit = ++g_hits;
@@ -253,24 +252,8 @@ float GetLevelDetour(void* self)
     EnsureLiveThresholds();
     const int cap = haveId ? CapForClass(g_caps, id) : kDefaultCap;
 
-    // 满级后 XP 不再增长（与原版满级行为一致）。
-    // 原版由 OnRaidFinish 的 cmovb 把 XP 截断到"阈值表最后一项"，而本插件要按职业上限截断，
-    // 只靠改表做不到（表是全局的），所以在这里把超额 XP 回写为该职业上限对应的阈值。
-    // 写之前必须确认对象真的是角色对象：GetResolveLevel 会被通用 thunk（4849C0）调用，
-    // this 不保证是 Hero，往非角色对象 +0x1328 写 4 字节会破坏堆（上次闪退的教训之一）。
-    // 校验方式：对象虚表 + 0x168 槽必须指向同一个 GetResolveLevel。
-    const std::size_t capIndex = static_cast<std::size_t>(std::clamp(cap, kMinCap, kMaxCap));
-    if (capIndex < g_thresholds.size() && xp > g_thresholds[capIndex]
-        && xp <= kXpSanityLimit && IsActorObject(self)) {
-        const std::uint32_t limited = g_thresholds[capIndex];
-        if (WriteActorXp(self, limited)) {
-            if (++g_xpLimited <= 16) {
-                INFO("xp capped at class limit: class={} {} -> {} (cap={})",
-                    haveId ? id : "?", xp, limited, cap);
-            }
-            xp = limited;
-        }
-    }
+    // 只读：按职业上限截断"返回的等级"，绝不修改 self 的任何字段。
+    // XP 封顶由游戏原生的 cmovb 完成（阈值表由 MOD 数据补到 8 项、末项 60）。
 
     // 极端 XP 不参与插值，直接按上限返回，避免减法/索引在异常存档下回绕。
     const float level = xp > kXpSanityLimit
@@ -327,7 +310,9 @@ bool Install(const CapMap& caps)
         kLevelChangePattern.data(), kLevelChangePattern.size(), "LevelChangeCheck");
     auto* const rosterSite = FindUnique(textPtr, textSize,
         kRosterLoopPattern.data(), kRosterLoopPattern.size(), "RosterElementResLoop");
-    if (!levelSite || !clampSite || !iconSite || !changeSite || !rosterSite) {
+    auto* const lootSite = FindUnique(textPtr, textSize,
+        kLootLevelPattern.data(), kLootLevelPattern.size(), "LootLevelFilter");
+    if (!levelSite || !clampSite || !iconSite || !changeSite || !rosterSite || !lootSite) {
         WARN("Incompatible game version, NOT patching");
         return false;
     }
@@ -358,14 +343,17 @@ bool Install(const CapMap& caps)
         kLevelChangePattern.data() + kLevelChangeJumpOffset, kLevelChangePatch.size()) == 0;
     if (!changeJumpOk) WARN("V7 level-change jump bytes mismatch; NOT patching");
 
-    if (!verified || !vtableOk || !changeJumpOk) {
+    const bool lootJaOk = std::memcmp(lootSite + kLootJaOffset,
+        kLootJaExpected.data(), kLootJaExpected.size()) == 0;
+    if (!lootJaOk) WARN("V10 loot level-filter ja bytes mismatch; NOT patching");
+
+    if (!verified || !vtableOk || !changeJumpOk || !lootJaOk) {
         WARN("verification failed; NOT patching");
         return false;
     }
 
     g_caps = caps;
     g_moduleBase = base;
-    g_levelSite = levelAddr;
     g_maxCap = maxCap;
     g_thresholds = BuildThresholds(liveBegin, liveCount, maxCap);
 
@@ -375,34 +363,36 @@ bool Install(const CapMap& caps)
         return false;
     }
 
-    dku::Hook::WriteData(clampSite + kClampOffset, kClampPatch.data(), kClampPatch.size());
+    // 原生 XP clamp 保留不动（见 kExpectedClamp 处的说明）：不写这个站点。
     const std::uint8_t iconBound = kIconBoundValue;
     const std::uint8_t rosterBound = kRosterBoundValue;
     dku::Hook::WriteData(iconSite + kIconBoundOffset, &iconBound, 1);
     dku::Hook::WriteData(rosterSite + kRosterBoundOffset, &rosterBound, 1);
     dku::Hook::WriteData(changeSite + kLevelChangeJumpOffset,
         kLevelChangePatch.data(), kLevelChangePatch.size());
-    ::FlushInstructionCache(::GetCurrentProcess(), clampSite + kClampOffset, kClampPatch.size());
+    dku::Hook::WriteData(lootSite + kLootJaOffset, kLootJaPatch.data(), kLootJaPatch.size());
     ::FlushInstructionCache(::GetCurrentProcess(), iconSite + kIconBoundOffset, 1);
     ::FlushInstructionCache(::GetCurrentProcess(), rosterSite + kRosterBoundOffset, 1);
     ::FlushInstructionCache(::GetCurrentProcess(), changeSite + kLevelChangeJumpOffset,
         kLevelChangePatch.size());
-    const bool clampVerified = std::memcmp(clampSite + kClampOffset,
-        kClampPatch.data(), kClampPatch.size()) == 0;
+    ::FlushInstructionCache(::GetCurrentProcess(), lootSite + kLootJaOffset, kLootJaPatch.size());
     const bool iconVerified = iconSite[kIconBoundOffset] == iconBound;
     const bool rosterVerified = rosterSite[kRosterBoundOffset] == rosterBound;
     const bool changeVerified = std::memcmp(changeSite + kLevelChangeJumpOffset,
         kLevelChangePatch.data(), kLevelChangePatch.size()) == 0;
-    if (!clampVerified) WARN("V5 XP clamp writeback mismatch; level cap may stay at 6");
+    const bool lootVerified = std::memcmp(lootSite + kLootJaOffset,
+        kLootJaPatch.data(), kLootJaPatch.size()) == 0;
     if (!iconVerified) WARN("V6 icon loop writeback mismatch; level 7+ icons may not load");
     if (!rosterVerified) WARN("V9 roster res loop writeback mismatch; level 7+ 名册底图可能越界");
     if (!changeVerified) WARN("V8 level-change jump writeback mismatch; skill/UI refresh may be skipped");
+    if (!lootVerified) WARN("V11 loot level-filter writeback mismatch; high-level dungeon crash may persist");
 
-    INFO("installed: GetResolveLevel +{:X}, XP clamp +{:X} (writeback={}), icon loop +{:X} (bound={}, writeback={}), roster res loop +{:X} (bound={}, writeback={}), level-change +{:X} (writeback={}), maxCap={}, thresholds={}",
-        levelRva, clampRva, clampVerified, iconSite - textPtr + (text - base), iconBound,
+    INFO("installed: GetResolveLevel +{:X}, XP clamp NATIVE +{:X} (untouched), icon loop +{:X} (bound={}, writeback={}), roster res loop +{:X} (bound={}, writeback={}), level-change +{:X} (writeback={}), loot level-filter +{:X} (writeback={}), maxCap={}, thresholds={}",
+        levelRva, clampRva, iconSite - textPtr + (text - base), iconBound,
         iconVerified, rosterSite - textPtr + (text - base), rosterBound, rosterVerified,
         changeSite - textPtr + (text - base) + kLevelChangeJumpOffset,
-        changeVerified, maxCap, g_thresholds.size());
+        changeVerified, lootSite - textPtr + (text - base) + kLootJaOffset,
+        lootVerified, maxCap, g_thresholds.size());
     return true;
 }
 

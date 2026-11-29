@@ -131,6 +131,7 @@ ImageBase `0x140000000`。以下为 RVA，**离线版不同，靠特征码定位
 | `62F01B` | 该资产的加载循环 `inc ebx; cmp ebx,7; jl`，本插件改成 `cmp ebx,21` |
 | `7BB9B0` | `UI::CampaignAssets::Load`，加载等级徽章贴图 |
 | `7BDF6C` | 图标加载循环的 `inc ebx; cmp ebx,7`，本插件改成 `cmp ebx,11`（lvl0–lvl10） |
+| `4D6340` / `4D642A` | 加权随机选择（遭遇/掉落表），按 `min<=level<=max` 过滤；`max_level=6` 时 7 级英雄无匹配 entry 导致 `entries[-1]` 越界。本插件把上界判断的 `ja` 改成 NOP |
 
 注：`Actor+0x137C` 不是等级字段（实测自定义职业该值为 37），不要据此找缓存等级；
 存档里也没有独立的 `resolveLevel`，等级完全由 XP 实时算出。
@@ -143,8 +144,8 @@ ImageBase `0x140000000`。以下为 RVA，**离线版不同，靠特征码定位
 3. 在 `GetResolveLevel` 入口打 detour：按 `Hero+0x1320` → `ActorClass+8`（内嵌 `char[0x40]`）
    取职业 id，查表得到上限；阈值表按最后一段步长（原版 12）向后扩展，用同样的插值公式算等级，
    超过该职业上限就截断。
-4. 把 `OnRaidFinish` 的 XP 截断改成直通（`mov edx,eax` + NOP），否则高等级需要的 XP 会被 48 卡住。
-   原版上限 6 的英雄即使 XP 超过 48，`GetResolveLevel` 仍返回 6，行为不变。
+4. **不 patch** `OnRaidFinish` 的 XP 截断（保留原生 `cmovb`）。游戏自己把 XP 封顶到阈值表
+   最后一项（数据已补到 8 项、末项 60），满级后经验自然停止增长；这也是唯一安全的封顶方式。
 5. 把 `OnRaidFinish` 的等级变化判断 `je`（`587786`）改成 NOP。否则 XP 早已超过新门槛的英雄
    在加经验前后都返回同一上限值，游戏误判"等级没变"，跳过技能解锁与等级条刷新（详见第 5 节）。
 6. 用 MOD 数据覆盖 `campaign/roster/roster.variables.json`，把 `resolve_level_thresholds`
@@ -152,8 +153,11 @@ ImageBase `0x140000000`。以下为 RVA，**离线版不同，靠特征码定位
 7. 把名册底图加载循环（`62F01B`）的边界也从 7 放宽到 21。名册底图是**按 `level-1` 下标**
    从 20 项容器里取用的（`6AFCE4`），容器只有 6 项时 7 级会越界读，必须同步放宽；
    `campaign/town/roster/rosterelement_res7..20.png` 由 `res6.png` 复制补齐（缺文件只会报占位图）。
-8. detour 里把超额 XP 收回该职业上限对应的阈值（写前校验 `[self]+0x168` 指向同一函数），
-   让满级后经验不再增长，并保证名册自算逻辑与职业上限一致。
+8. detour **只读不写**：按职业上限截断返回的等级；XP 封顶完全交给游戏原生 clamp（见第 4 条）。
+   **插件运行时不写任何游戏对象或容器内存**。
+9. 把加权随机选择函数（`4D6340`）里按等级上界过滤的 `ja no_match`（`4D642A`）改成 NOP。
+   7 级英雄若保留原版 `max_level<=6` 过滤，会没有任何 entry 入选，`entries[-1]` 越界崩在
+   `4D6501`（`0xC0000005`）。放宽后 7 级按满级 entry 处理，6 级及以下行为不变。详见 4.4。
 
 ### 4.1 为什么必须改数据表，而不是改函数
 
@@ -183,24 +187,27 @@ ImageBase `0x140000000`。以下为 RVA，**离线版不同，靠特征码定位
 `live threshold vector extended` 之后十几秒硬崩。已改为数据覆盖（第 4.1 节），
 **运行时绝不改游戏自己的容器**。改代码只在安装阶段用 `WriteData` 打补丁。
 
-detour 里的 XP 回写（`Hero+0x1328`）是安全的：写前用虚表槽 `0x168` 校验对象类型，
-且只在本插件配置过的职业（写了 `level_cap:`）上发生，未配置的职业不写。
+另一次是 detour 里的 XP 回写：`GetResolveLevel` 会被通用 thunk（`4849C0`：
+`mov rax,[rcx]; call [rax+0x168]`）调用，传入的 `this` 不保证是 Hero——敌人、随从同样
+继承 `Actor` 并实现这个虚函数，虚表槽 `0x168` 对它们全部指向同一函数。曾经以为
+"槽位对得上就能安全写 `Hero+0x1328`"，实际上区分不了对象类型，往非英雄对象写 4 字节
+就是越界写堆，症状是读档/进城时随机闪退。**已彻底移除该回写**，detour 现在只读不写。
 
 计数器与日志：detour 每次进入都 `+1`，前若干条命中写日志；被截断的命中单独计数。
 
-### 4.3 上限如何落地：XP 收回职业上限
+### 4.3 上限如何落地：只读等级 + 原生 XP clamp
 
-阈值表本身是全局一张，但上限仍按职业区分，靠两步配合：
+阈值表本身是全局一张，但上限仍按职业区分，靠两步配合，**运行时不写游戏内存**：
 
-1. `GetResolveLevel` 的 detour 按职业上限截断返回的等级；
-2. detour 里把**超额 XP 收回**到该职业上限对应的阈值（`xp capped at class limit: ... 748 -> 60`）。
-   名册那套自算逻辑只读 XP 和表，所以 XP 停在 threshold[cap] 后，名册、面板、技能三者一致。
+1. `GetResolveLevel` 的 detour 按职业上限截断返回的等级（技能解锁、详情面板走这条）；
+2. 数据表把 `resolve_level_thresholds` 从 7 项补到 8 项（末尾 `60`）。游戏原生的
+   `OnRaidFinish` clamp 会把 XP 封顶到表最后一项，名册卡片自算逻辑读到的 XP 与表都支持到 7 级，
+   三者因此一致；满级后 XP 停在表末项，不再增长。
 
-写 XP 之前会校验对象类型：`[self] + 0x168` 必须指向同一个 `GetResolveLevel`。
-`GetResolveLevel` 会被通用 thunk（`4849C0`）调用，`this` 不保证是 Hero；没有这道校验就写，
-就是上次闪退的原因之一。校验不过就一个字节都不写。
+**不 patch XP clamp、不回写 XP**：一旦把 `cmovb` 改成直通，XP 会无限增长，就只能靠
+detour 写对象内存来封顶，而那正是上面说的堆破坏闪退。
 
-**满级后经验不再增长**，与原版一致（原版封顶 48，这里封顶 threshold[该职业上限]）。
+**满级后经验不再增长**，与原版机制一致：原版封顶 48（7 项表末项），这里封顶 60（8 项表末项）。
 
 遗留的显示差异：工具提示里的经验上限显示的是**表的最后一项**，所以 6 级职业满级会显示
 `48/60` 而不是 `48/48`。要支持更高上限就把 `mod/campaign/roster/roster.variables.json`
@@ -233,6 +240,19 @@ detour 里的 XP 回写（`Hero+0x1328`）是安全的：写前用虚表槽 `0x1
    **现在 DLL 不依赖 `max_resource_entries` 的具体数值**，`resource_manager.setup`
    可以按需调大以装更多 MOD。
 
+3. **第三次（7 级进地牢必崩）**：玩家升到 7 级后进地牢/开门即闪退。Windows 事件日志：
+   `0xC0000005`，错误模块 **Darkest.exe**，偏移 `0x4D6501`。
+   根因是游戏自身的加权随机选择函数（`4D6340`，遭遇/掉落表 `entries`/`chances`）：
+   它按 `level` 过滤 entry（`min_level <= level <= max_level`），而原版所有 entry 的
+   `max_level=6`。英雄 7 级时全部 entry 被跳过，`entries` 为空，函数末尾仍取
+   `entries[size-1]` = `entries[-1]`，越界读崩溃。
+   **修复**：把等级上界判断 `4D642A` 的 `ja no_match`（`77 05`）改成 2 个 NOP，
+   只保留 `min_level` 下界过滤，7 级英雄按满级 6 的 entry 处理。
+   6 级及以下行为不变（`6 > 6` 为假，原版就不跳过）。日志出现
+   `loot level-filter +4D642A (writeback=true)` 表示补丁装上。
+   Windows 事件日志是定位此类崩溃的关键：错误模块是 Darkest.exe 而非插件 DLL，
+   偏移落在 exe 代码里，说明是插件改动的等级值触发了游戏原有边界 bug。
+
 判断方法：`app.log` 能写出几十行说明 DLL 早已加载成功（DLL 在写第一行日志前就注入），
 所以"日志停在第 35 行"不是加载器死循环，而是游戏自身初始化/资源加载阶段的问题。
 真正定位要看 Windows 事件查看器的异常模块与异常码。
@@ -243,7 +263,10 @@ detour 里的 XP 回写（`Hero+0x1328`）是安全的：写前用虚表槽 `0x1
 
 先看日志 `<游戏根目录>\DDModLoader\log\hero_level_cap.log`：
 
-- 出现 `installed: ... (writeback=true)` 才说明 XP 截断补丁真的写进去了；`writeback=false` 表示写入失败。
+- 出现 `installed: ... loot level-filter +4D642A (writeback=true)` 表示等级上界过滤补丁装上；
+  缺它则 7 级英雄进地牢会崩（`0xC0000005`，Darkest.exe `4D6501`）。
+- 出现 `installed: ... XP clamp NATIVE ... (untouched)` 表示 XP 封顶由游戏原生完成，插件没有 patch 它；
+  三处 `writeback=true`（icon / roster / level-change）才说明对应补丁写进去了。
 - `level cap from info: class=xxx cap=7` 表示 info 块被读到了；没有这行说明文件位置/职业名不对。
 - `XP above vanilla: class=xxx xp=50 ... intLevel=6` 是关键证据：XP 已经超过原版 48，补丁生效。
 
@@ -295,14 +318,14 @@ detour 里的 XP 回写（`Hero+0x1328`）是安全的：写前用虚表槽 `0x1
 而 Hero 对象的内存扫描里也找不到值为 6 的等级字段（唯一像等级的是 `hero+0x1318 = 7`，
 那是已经算好的等级缓存，但它由别的路径写入）。
 
-所以插件在首次调用时会把**游戏运行时的阈值 vector 原地加长**（`TryExtendThresholdVector`）：
-在现有 capacity 内追加 `60, 72, …` 直到 `职业上限 + 1` 项，再把 vector 的 end 指针前移。
-这样所有直接读表的代码都能算出 7 级以上。日志 `live threshold vector extended: 7 -> 8 entries, last=60`
-表示成功；出现 `threshold vector capacity too small` 表示该版本无法原地扩容（此时只会退回 detour 方案）。
+所以必须让**数据表本身**变长，而不是改函数、更不是运行时改内存里的 vector（后者会导致堆损坏闪退）。
+安装器把 `campaign/roster/roster.variables.json` 的 `resolve_level_thresholds` 从 7 项补到 8 项
+（末尾 `60`），游戏自己的解析器建表，所有读表路径（名册、面板、技能）自然都会算到 7 级。
+日志 `live thresholds loaded: 8 entries, last=60` 表示数据表已生效；若仍是
+`7 entries, last=48`，说明数据文件没被读到（检查 MOD 启用状态 / 安装器是否覆盖）。
 
-因为表被加长后「XP 封顶在 48」对默认 6 级职业不再成立，detour 里另外按职业上限
-把超额 XP 回写（日志 `xp clamped to cap: class=xxx 648 -> 48`），保持「不写 `level_cap:`
-就是原版 6 级」的语义。
+默认 6 级职业的 XP 同样会被原生 clamp 封顶到表末项 60，工具提示显示 `48/60` 而非 `48/48`；
+但等级始终按职业上限截断为 6，行为与原版一致。
 
 **7 级以上的称号文本**：游戏只有 `str_resolve_0..6`，7 级会显示成 `[<str_resolve_7>]`。
 插件在 `mods/HeroLevelCap/localization/` 放了一份 `str_resolve_7..26` 的补充表（中英各一份）。
