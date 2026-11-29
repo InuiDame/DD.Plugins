@@ -83,4 +83,13 @@ inline int*  ActorBlockCharges(void* actor) {
 float ActorMaxHealth(void* actor);
 float BarWidth(int rank, bool shared);
 
+// The native status-bar height is stored in the game image next to the width
+// tables used by Overlay::DrawHealthBar (RVA 6F7D20). Reading it at runtime
+// keeps the shield bar the same height as the health and stress bars.
+constexpr uint32_t kRvaBarHeight = 0x10AA790;
+inline float NativeBarHeight() {
+    float h = *(const float*)(ModuleBase() + kRvaBarHeight);
+    return (h >= 2.0f && h <= 100.0f) ? h : 10.0f;
+}
+
 } // namespace dds

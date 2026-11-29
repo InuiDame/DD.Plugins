@@ -1,5 +1,5 @@
 {
-  "_comment": "Shield effect table. Each key must match an effect name in shield.effects.darkest. op: add/addpct/max/maxpct/set/full/break/damage/regen/decay/pierce. duration is in combat rounds (regen/decay only).",
+  "_comment": "Shield effect table. Each key must match an effect name in shield.effects.darkest. op: add/addpct/max/maxpct/set/full/break/damage/damagepct/regen/decay/pierce. duration is in combat rounds (regen/decay only).",
 
   "effects": {
     "shield_self_gain_5":   { "op": "add",    "value": 5  },
@@ -20,7 +20,7 @@
 
     "shield_damage_5":      { "op": "damage", "value": 5  },
     "shield_damage_10":     { "op": "damage", "value": 10 },
-    "shield_damage_pct_25": { "op": "damage", "value": 25 },
+    "shield_damage_pct_25": { "op": "damagepct", "value": 25 },
 
     "shield_self_max_10":   { "op": "max",    "value": 10 },
     "shield_self_max_25":   { "op": "max",    "value": 25 },

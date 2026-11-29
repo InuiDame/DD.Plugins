@@ -10,16 +10,22 @@ struct Config {
 
     // bar rendering
     bool  barShow = true;
-    float barHeight = 6.0f;
+    // Read the game's own status-bar height/width table instead of the tuned
+    // values below. This is what makes the shield bar line up like the native
+    // health and stress bars at any resolution/UI scale.
+    bool  nativeGeometry = true;
+    float barHeight = 10.0f;
     float barGap = 2.0f;
     float barXOffset = 0.0f;
     float barYOffset = 0.0f;
     float barWidthScale = 1.0f;
     bool  barAlwaysShow = false;      // false = hide the bar when shield is 0
-    float fillR = 0.30f, fillG = 0.75f, fillB = 1.00f, fillA = 1.00f;
-    float backR = 0.04f, backG = 0.08f, backB = 0.14f, backA = 0.85f;
+    // Default palette matches the native stress bar (warm gold) rather than
+    // the previous custom blue, so the bar reads as part of the game UI.
+    float fillR = 0.85f, fillG = 0.62f, fillB = 0.16f, fillA = 1.00f;
+    float backR = 0.10f, backG = 0.09f, backB = 0.05f, backA = 0.90f;
     bool  barBorder = true;
-    float borderR = 0.75f, borderG = 0.92f, borderB = 1.00f, borderA = 0.9f;
+    float borderR = 0.95f, borderG = 0.80f, borderB = 0.35f, borderA = 0.95f;
 
     // UI coordinate space (Darkest Dungeon lays out its UI for 1920x1080 and
     // scales it to the real framebuffer).
@@ -32,14 +38,14 @@ struct Config {
 
     // tooltip + calibration
     bool tooltip = true;
-    bool calibrate = false;           // arrow keys adjust the bar live, F10 saves
+    bool calibrate = false;           // reserved; no live key calibration is wired up
 
     // shield rules
     float defaultMax = 0.0f;
     float startFlat = 0.0f;
     float startHpRatio = 0.0f;
     float maxHpRatio = 0.0f;
-    float mirrorHeal = 1.0f;
+    float mirrorHeal = 0.0f;     // keep in sync with DDShield.ini
     int   classIdOffset = 8;     // ActorClass id string offset (verified layout)
     int   actionOffset = 0xAC8;  // Actor quest-action enum (not animation)
     int   barHoldMs = 120;       // keep drawing this long after the last bar call

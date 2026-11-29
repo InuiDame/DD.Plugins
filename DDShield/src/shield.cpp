@@ -254,20 +254,22 @@ bool ActorHasSkillPrefix(void* actor, const char* id) {
 // (0x1404a1281) and other code dereferences `[hero+0x1320] + 0x1228/0xd4`.
 // The class id is the char buffer at +8 of that object.
 bool ReadClassId(void* actor, char out[64], int* usedOffset) {
-    if (usedOffset) *usedOffset = 0x1320;
+    const int classPtrOff = 0x1320;
+    const int idOff = g_cfg.classIdOffset;
+    if (usedOffset) *usedOffset = classPtrOff + idOff;
     if (g_classDefs.empty()) return false;
     if (!IsHeroActor(actor)) return false;
 
     void* cls = nullptr;
     __try {
-        cls = *(void**)((char*)actor + 0x1320);
+        cls = *(void**)((char*)actor + classPtrOff);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
     if (!cls) return false;
 
     __try {
-        const char* p = (const char*)cls + 8;
+        const char* p = (const char*)cls + idOff;
         for (int i = 0; i < 63; ++i) {
             char c = p[i];
             if (c == 0) { out[i] = 0; return i > 0; }

@@ -8,7 +8,7 @@ bool Init();
 void OnSwap();          // called from the SDL_GL_SwapWindow detour
 bool Ready();
 
-// Where F10 writes the tuned values.
+// Path of the loaded DDShield.ini (used by config persistence).
 void SetConfigPath(const std::wstring& path);
 
 } // namespace render

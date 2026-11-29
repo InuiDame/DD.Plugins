@@ -139,6 +139,26 @@ shield: .max 25 .start 25
 
 该 buff 在拥有 13 点 HOT 的同时，还会额外提供 1 回合 10 点最大护盾值和 10 点护盾值，且回合结束时护盾值掉 1 点。
 
+### 盾条的原生外观
+
+默认配置下，盾条不再依赖截图手调的像素偏移，而是读取游戏自己的状态条布局数据：
+
+- 高度取自 `Overlay::DrawHealthBar`（RVA `6F7D20`）使用的状态条高度表，宽度取自每个 rank 的原生宽度表；
+- 位置直接由血条绘制回调传入的坐标推导，随分辨率与 UI 缩放自动对齐；
+- 配色改为与原生压力条一致的暖金色，并补上顶/底高光细线，视觉上更接近游戏自带的状态条。
+
+对应开关是 `DDShield.ini` 里的 `nativeGeometry = 1`。设为 `0` 时回退到旧的手动参数（`height`、`gap`、`xOffset`、`yOffset`、`widthScale`、`scaleMul` 和三个颜色项）。
+
+需要说明的是，盾条仍然是插件自己的 OpenGL 覆盖层，并没有直接重入游戏的绘制函数。原因是 `Overlay::DrawHealthBar` 一次调用会同时绘制血条、压力条和它们的 tooltip，并向 `Actor+0x80..0x90` 写入动画状态；重入调用会污染原生血条的状态。因此这里复用的是它的**几何与配色**，而不是函数本身。
+
+### 已知问题与限制
+
+- 仅适配 `Darkest.exe` 的 Steam 版与 `_windowsnosteam` 版；结构偏移、RVA 和 14 条特征码写死，游戏更新后需要重新定位。
+- buff 规则 cave 与 `SDL_GL_SwapWindow` 长跳各自依赖写死的字节布局；不匹配时对应功能会降级并写日志。
+- `F10` 实时校准是未实现的空壳，配置文件由安装流程放置，不会自动回写。
+- `hideActing=1` 会在任意角色做动作时隐藏所有盾条（原生血条只隐藏当前角色）。
+- 本仓库尚无实机截图验收记录；离线编译通过不等于 UI 表现已验证。
+
 ### 适用场景
 
 - 为角色或怪物制作独立护盾机制。
@@ -308,6 +328,26 @@ The tooltip text is `buff_rule_data_tooltip_shielded` in `localization/shield.st
 ```
 
 While this buff has 13 points of HOT, it also additionally provides 10 max shield value and 10 shield value for 1 turn, and at the end of the turn the shield value drops by 1 point.
+
+### Native-looking bars
+
+By default the shield bar no longer relies on screenshot-tuned pixel offsets:
+
+- its height comes from the same status-bar height table that `Overlay::DrawHealthBar` (RVA `6F7D20`) reads, and its width from the native per-rank width table;
+- its position is derived from the coordinates passed to the health-bar callback, so it follows the resolution and UI scale automatically;
+- its palette matches the native stress bar (warm gold), with top/bottom hairlines that mimic the in-game bevel.
+
+This is controlled by `nativeGeometry = 1` in `DDShield.ini`. Set it to `0` to fall back to the old hand-tuned parameters (`height`, `gap`, `xOffset`, `yOffset`, `widthScale`, `scaleMul` and the three colours).
+
+The bar is still an OpenGL overlay rather than a call into the game's own draw function. `Overlay::DrawHealthBar` draws the HP bar, the stress bar and their tooltips in one call and writes animation state into `Actor+0x80..0x90`, so re-entering it would corrupt the native bars. Only its geometry and palette are reused here.
+
+### Known issues and limitations
+
+- Only the Steam and `_windowsnosteam` builds of `Darkest.exe` are supported; offsets, RVAs and the 14 signatures are fixed and need re-locating after a game update.
+- The buff-rule cave and the `SDL_GL_SwapWindow` long jump each depend on hard-coded byte layouts; a mismatch disables that feature and writes a warning to the log.
+- The `F10` live calibration was never implemented; the config file is placed by the installer and is not written back automatically.
+- `hideActing=1` hides every shield bar while any actor is animating (the native HP bar only hides the acting actor).
+- No in-game screenshot acceptance test is recorded in this repository; a successful offline build does not prove the UI looks correct.
 
 ### Use Cases
 

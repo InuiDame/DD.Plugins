@@ -2,6 +2,10 @@
 #include <string>
 #include "config.h"
 int main(int argc, char** argv) {
+    if (argc < 2) {
+        printf("usage: test_config <path-to-DDShield.ini>\n");
+        return 2;
+    }
     std::wstring p;
     for (char* c = argv[1]; *c; ++c) p += (wchar_t)*c;
     dds::g_cfg.Load(p);

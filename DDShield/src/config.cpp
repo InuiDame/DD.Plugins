@@ -62,6 +62,7 @@ bool Config::Load(const std::wstring& path) {
             else if (key == "debugLog") debugLog = on;
         } else if (section == "bar") {
             if (key == "show") barShow = on;
+            else if (key == "nativeGeometry") nativeGeometry = on;
             else if (key == "height") barHeight = (float)atof(val.c_str());
             else if (key == "gap") barGap = (float)atof(val.c_str());
             else if (key == "yOffset") barYOffset = (float)atof(val.c_str());
@@ -128,22 +129,33 @@ bool Config::Save(const std::wstring& path) const {
     FILE* f = nullptr;
     _wfopen_s(&f, path.c_str(), L"wb");
     if (!f) return false;
-    fprintf(f, "; DDShield configuration (auto-saved by F10)\n");
+    fprintf(f, "; DDShield configuration\n; Written by Config::Save; keep a backup before editing.\n\n");
     fprintf(f, "[general]\nenabled = %d\ndebugLog = %d\n\n", (int)enabled, (int)debugLog);
-    fprintf(f, "[bar]\nshow = %d\nheight = %.1f\ngap = %.1f\nxOffset = %.1f\nyOffset = %.1f\n",
-            (int)barShow, barHeight, barGap, barXOffset, barYOffset);
-    fprintf(f, "widthScale = %.3f\nalwaysShow = %d\nborder = %d\n",
-            barWidthScale, (int)barAlwaysShow, (int)barBorder);
-    fprintf(f, "autoScale = %d\nuiWidth = %.0f\nuiHeight = %.0f\nscaleMul = %.3f\n",
-            (int)autoScale, uiWidth, uiHeight, barScaleMul);
+    fprintf(f, "[bar]\nshow = %d\nnativeGeometry = %d\nheight = %.1f\ngap = %.1f\n"
+               "xOffset = %.1f\nyOffset = %.1f\nwidthScale = %.3f\n",
+            (int)barShow, (int)nativeGeometry, barHeight, barGap, barXOffset, barYOffset,
+            barWidthScale);
+    fprintf(f, "alwaysShow = %d\nborder = %d\nautoScale = %d\nstretch = %d\n",
+            (int)barAlwaysShow, (int)barBorder, (int)autoScale, (int)barStretch);
+    fprintf(f, "uiWidth = %.0f\nuiHeight = %.0f\nscaleMul = %.3f\nuseLayoutOffset = %d\n",
+            uiWidth, uiHeight, barScaleMul, (int)barUseLayoutOffset);
     fprintf(f, "tooltip = %d\ncalibrate = %d\n", (int)tooltip, (int)calibrate);
     fprintf(f, "fillColor = %.2f, %.2f, %.2f, %.2f\n", fillR, fillG, fillB, fillA);
     fprintf(f, "backColor = %.2f, %.2f, %.2f, %.2f\n", backR, backG, backB, backA);
     fprintf(f, "borderColor = %.2f, %.2f, %.2f, %.2f\n\n", borderR, borderG, borderB, borderA);
-    fprintf(f, "[shield]\ndefaultMax = %.1f\nstartFlat = %.1f\nstartHpRatio = %.3f\n",
-            defaultMax, startFlat, startHpRatio);
-    fprintf(f, "maxHpRatio = %.3f\nmirrorHeal = %.3f\nregenPerRound = %.1f\ndecayPerRound = %.1f\n",
-            maxHpRatio, mirrorHeal, regenPerRound, decayPerRound);
+    fprintf(f, "[shield]\ndefaultMax = %.1f\nstartFlat = %.1f\nstartHpRatio = %.3f\n"
+               "maxHpRatio = %.3f\nmirrorHeal = %.3f\n",
+            defaultMax, startFlat, startHpRatio, maxHpRatio, mirrorHeal);
+    fprintf(f, "regenPerRound = %.1f\ndecayPerRound = %.1f\nclassIdOffset = %d\n"
+               "actionOffset = 0x%X\nbarHoldMs = %d\n",
+            regenPerRound, decayPerRound, classIdOffset, (unsigned)actionOffset, barHoldMs);
+    fprintf(f, "hideWhenCursor = %d\nhideInPanels = %d\nclassShield = %d\nhideActing = %d\n",
+            (int)hideWhenCursor, (int)hideInPanels, (int)classShield, (int)hideActing);
+    fprintf(f, "actingValues = ");
+    for (int i = 0; i < actingValueCount; ++i) fprintf(f, "%s%d", i ? "," : "", actingValues[i]);
+    fprintf(f, "\nactionAllow = ");
+    for (int i = 0; i < actionAllowCount; ++i) fprintf(f, "%s%d", i ? "," : "", actionAllow[i]);
+    fprintf(f, "\n");
     fclose(f);
     return true;
 }

@@ -73,8 +73,11 @@ bool GameResolve() {
         "4C 8B DC 53 55 56 57 48 83 EC 68 48 8B F1 33 ED">());
     ok += Resolve("Menu::OnUnpause", g_game.menuUnpause, menuUnpause);
 
-    g_game.ready = ok >= 4; // bar + damage hooks are the minimum
-    INFO("GameResolve: {}/14 functions resolved", ok);
+    // The shield needs the bar hook for geometry and the damage hook for
+    // absorption; four arbitrary matches are not enough to enable it.
+    g_game.ready = g_game.barDraw && g_game.consumeBlock &&
+                   g_game.applyHealthDamage && g_game.applyHealthDamageMonster;
+    INFO("GameResolve: {}/14 functions resolved, ready={}", ok, (int)g_game.ready);
     return g_game.ready;
 }
 

@@ -170,7 +170,8 @@ bool CompileShader(GLenum type, const char* src, GLuint& out) {
 
 // ---- GDI text texture -----------------------------------------------------
 TextTex* GetTextTexture(const std::wstring& text, int heightPx) {
-    auto key = text;
+    // The same label can be requested at several UI scales; keep each size.
+    const std::wstring key = text + L"#" + std::to_wstring(heightPx);
     auto it = g_textCache.find(key);
     if (it != g_textCache.end()) return &it->second;
 
@@ -421,8 +422,8 @@ void OnSwap() {
                 fbW, fbH, sx, sy, ox, oy);
         }
     }
-    ox *= g_cfg.barScaleMul;
-    oy *= g_cfg.barScaleMul;
+    // Do not scale ox/oy again: sx/sy already include barScaleMul, and
+    // scaling the letterbox offset pushes bars off-screen on non-16:9 windows.
 
     // status_bars layout: +0x20 = health_bar_offset.x (usually 50), +0x24 = .y
     float layoutOffX = 0.0f, layoutOffY = 0.0f;
@@ -455,6 +456,14 @@ void OnSwap() {
     Box hoverBox = { 0, 0, 0, 0 };
     ShieldState* hovered = nullptr;
 
+    // Native geometry: use the game's own bar height and width table (the
+    // same ones Overlay::DrawHealthBar uses) and drop the manual tuning
+    // offsets. Tuned values remain available when nativeGeometry is off.
+    const float barH = g_cfg.nativeGeometry ? NativeBarHeight() : g_cfg.barHeight;
+    const float widthMul = g_cfg.nativeGeometry ? 1.0f : g_cfg.barWidthScale;
+    const float extraX = g_cfg.nativeGeometry ? 0.0f : g_cfg.barXOffset;
+    const float extraY = g_cfg.nativeGeometry ? 0.0f : g_cfg.barYOffset;
+
     DWORD nowMs = GetTickCount();
     for (auto& kv : Shields()) {
         ShieldState& s = kv.second;
@@ -465,11 +474,11 @@ void OnSwap() {
         if (s.lastSeen == 0 || nowMs - s.lastSeen > (DWORD)g_cfg.barHoldMs) continue;
         if (s.cur <= 0.0f && !g_cfg.barAlwaysShow) continue;   // hide when empty
 
-        float w = s.geo.width * g_cfg.barWidthScale * sx;
+        float w = s.geo.width * widthMul * sx;
         if (w <= 1.0f) continue;
-        float h = g_cfg.barHeight * sy;
-        float left = ox + (s.geo.x + layoutOffX) * sx + g_cfg.barXOffset;
-        float top = oy + (s.geo.y + layoutOffY - g_cfg.barGap - g_cfg.barHeight) * sy + g_cfg.barYOffset;
+        float h = barH * sy;
+        float left = ox + (s.geo.x + layoutOffX) * sx + extraX;
+        float top = oy + (s.geo.y + layoutOffY - g_cfg.barGap - barH) * sy + extraY;
 
         if (g_cfg.barBorder)
             AddQuad(solids, fbW, fbH, left - 1, top - 1, w + 2, h + 2,
@@ -480,6 +489,14 @@ void OnSwap() {
         if (ratio > 0.0f)
             AddQuad(solids, fbW, fbH, left, top, w * ratio, h,
                     g_cfg.fillR, g_cfg.fillG, g_cfg.fillB, g_cfg.fillA);
+        if (g_cfg.nativeGeometry) {
+            // The native status bars have a bright top bevel and a dark lower
+            // edge; these two hairlines are what makes a flat quad read as an
+            // in-game bar instead of an overlay rectangle.
+            float hair = std::max(1.0f, sy);
+            AddQuad(solids, fbW, fbH, left, top, w, hair, 1.0f, 0.92f, 0.60f, 0.75f);
+            AddQuad(solids, fbW, fbH, left, top + h - hair, w, hair, 0.10f, 0.06f, 0.02f, 0.80f);
+        }
 
         if (g_cfg.tooltip && mx >= left - 2 && mx <= left + w + 2 &&
             my >= top - 4 && my <= top + h + 4) {
