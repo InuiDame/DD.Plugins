@@ -100,19 +100,9 @@ constexpr std::uintptr_t kRvaLootSelect = 0x4D6340;
 constexpr std::array<std::uint8_t, 6> kLootSelectStolen{ 0x48, 0x8B, 0xC4, 0x55, 0x53, 0x56 };
 constexpr std::uint32_t kVanillaMaxLevel = 6;
 
-// 函数尾部取候选数组最后一项的地方。候选为空时 dec ecx -> -1，
-// mov ecx,[r9+rcx*4] 越界读，就是事件查看器里的 4D6501。兜底改为：候选为空时
-// 退化为第 0 项（entries.begin），至少不再越界；正常路径字节语义不变。
-constexpr std::uintptr_t kRvaLootEmptyGuard = 0x4D64F4;
-constexpr std::array<std::uint8_t, 17> kLootEmptyGuardOriginal{
-    0x48, 0x8B, 0x4D, 0xDF, 0x49, 0x2B, 0xC9, 0x48, 0xC1,
-    0xF9, 0x02, 0xFF, 0xC9, 0x41, 0x8B, 0x0C, 0x89,
-};
-
 using LootSelectFn = void* (__cdecl*)(void* table, void* query);
 LootSelectFn g_lootSelectOriginal = nullptr;
 std::atomic<int> g_lootProbeCount{ 0 };
-std::uint8_t* g_lootEmptyGuardCave = nullptr;
 
 // 运行时地址（RVA）
 constexpr std::uintptr_t kRvaRosterVariables = 0x118E0B8;  // 指针 -> vector<uint32>（阈值表）
@@ -260,7 +250,7 @@ LootProbe InspectLootQuery(void* table, void* query, std::uint32_t effectiveLeve
         if (begin && end && end >= begin) {
             const std::uintptr_t bytes = static_cast<std::uintptr_t>(end - begin);
             p.entries = static_cast<std::uint32_t>(bytes / 0x130);
-            for (std::uint32_t i = 0; i < p.entries; ++i) {
+            for (std::uint32_t i = 0; i < p.entries && i < 512; ++i) {
                 const auto* e = begin + static_cast<std::size_t>(i) * 0x130;
                 const std::uint32_t cat = *reinterpret_cast<const std::uint32_t*>(e);
                 const std::uint32_t hash = *reinterpret_cast<const std::uint32_t*>(e + 0x44);
@@ -284,6 +274,10 @@ LootProbe InspectLootQuery(void* table, void* query, std::uint32_t effectiveLeve
     return p;
 }
 
+// 原函数返回 entry+0xF0。极端情况下没有可用候选，返回一个全零的静态 entry，
+// 让调用者拿到可读内存，而不是在 entries[-1] 上崩溃。
+std::array<std::uint8_t, 0x130> g_dummyLootEntry{};
+
 void* LootSelectDetour(void* table, void* query)
 {
     if (!g_lootSelectOriginal || !query) {
@@ -299,8 +293,8 @@ void* LootSelectDetour(void* table, void* query)
     }
 
     const int n = g_lootProbeCount.fetch_add(1, std::memory_order_relaxed);
+    const LootProbe p = InspectLootQuery(table, query, effective);
     if (n < 12) {
-        const LootProbe p = InspectLootQuery(table, query, effective);
         if (p.ok) {
             INFO("loot select: cat={} hash={} level={}->{} entries={} matches={} e0.min={} e0.max={}",
                 p.category, p.hash, p.level, effective, p.entries, p.matches, p.firstMin, p.firstMax);
@@ -309,65 +303,45 @@ void* LootSelectDetour(void* table, void* query)
         }
     }
 
-    void* const result = g_lootSelectOriginal(table, query);
+    void* callQuery = query;
+    std::uint8_t safeQuery[0x4C];
+    if (!p.ok || p.matches == 0) {
+        // 原查询在 7 级下筛不出候选：复制查询，按类别 0..15 / hash 0 找一个有候选的组合。
+        std::memcpy(safeQuery, q, sizeof(safeQuery));
+        const std::uint32_t zero = 0;
+        for (std::uint32_t cat = 0; cat < 16; ++cat) {
+            std::memcpy(safeQuery, &cat, sizeof(cat));
+            std::memcpy(safeQuery + 0x44, &zero, sizeof(zero));
+            std::memcpy(safeQuery + 0x48, &effective, sizeof(effective));
+            const LootProbe sp = InspectLootQuery(table, safeQuery, effective);
+            if (sp.ok && sp.matches > 0) {
+                callQuery = safeQuery;
+                if (n < 12) {
+                    INFO("loot select fallback: cat={} -> {} (hash=0) matches={}",
+                        p.ok ? p.category : 0xFFFFFFFFu, cat, sp.matches);
+                }
+                break;
+            }
+        }
+        if (callQuery == query && n < 12) {
+            WARN("loot select fallback: no category with candidates; using dummy entry");
+        }
+    }
+
+    void* result = nullptr;
+    if (callQuery != query) {
+        result = g_lootSelectOriginal(table, callQuery);
+    } else if (!p.ok || p.matches == 0) {
+        // 连兜底类别都没有：绝不让原函数走进 entries[-1]。
+        result = g_dummyLootEntry.data() + 0xF0;
+    } else {
+        result = g_lootSelectOriginal(table, query);
+    }
+
     if (clamped) {
         *reinterpret_cast<std::uint32_t*>(q + 0x48) = saved;
     }
     return result;
-}
-
-bool InstallLootEmptyGuard()
-{
-    auto* const site = reinterpret_cast<std::uint8_t*>(g_moduleBase + kRvaLootEmptyGuard);
-    if (std::memcmp(site, kLootEmptyGuardOriginal.data(), kLootEmptyGuardOriginal.size()) != 0) {
-        WARN("V13 loot empty-guard site bytes mismatch; NOT patching");
-        return false;
-    }
-
-    constexpr std::size_t kCaveSize = 0x80;
-    auto* cave = static_cast<std::uint8_t*>(::VirtualAlloc(
-        nullptr, kCaveSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-    if (!cave) {
-        WARN("VirtualAlloc for loot empty-guard cave failed");
-        return false;
-    }
-
-    // 与原地字节等价，只是候选数 <=0 时用下标 0 而不是 -1。
-    std::array<std::uint8_t, 45> code{
-        0x48, 0x8B, 0x4D, 0xDF,             // mov rcx,[rbp-0x21]
-        0x49, 0x2B, 0xC9,                   // sub rcx,r9
-        0x48, 0xC1, 0xF9, 0x02,             // sar rcx,2
-        0x48, 0x85, 0xC9,                   // test rcx,rcx
-        0x7E, 0x04,                         // jle -> zero
-        0xFF, 0xC9,                         // dec ecx
-        0xEB, 0x04,                         // jmp -> load
-        0x31, 0xC9,                         // zero: xor ecx,ecx
-        0xEB, 0x04,                         // jmp -> compute
-        0x41, 0x8B, 0x0C, 0x89,             // load: mov ecx,[r9+rcx*4]
-        0x48, 0x69, 0xD9, 0x30, 0x01, 0x00, 0x00,  // imul rbx,rcx,0x130
-        0x4A, 0x03, 0x5C, 0xF6, 0x08,       // add rbx,[rsi+r14*8+8]
-        0xE9, 0, 0, 0, 0,                   // jmp back (patched below)
-    };
-    const std::uintptr_t back = reinterpret_cast<std::uintptr_t>(site) + kLootEmptyGuardOriginal.size();
-    const std::int32_t backRel = static_cast<std::int32_t>(
-        back - (reinterpret_cast<std::uintptr_t>(cave) + 40 + 5));
-    std::memcpy(code.data() + 41, &backRel, sizeof(backRel));
-    std::memcpy(cave, code.data(), code.size());
-
-    const std::int32_t caveRel = static_cast<std::int32_t>(
-        reinterpret_cast<std::uintptr_t>(cave) - (reinterpret_cast<std::uintptr_t>(site) + 5));
-    std::array<std::uint8_t, kLootEmptyGuardOriginal.size()> patch{};
-    patch[0] = 0xE9;  // jmp rel32
-    std::memcpy(patch.data() + 1, &caveRel, sizeof(caveRel));
-    for (std::size_t i = 5; i < patch.size(); ++i) patch[i] = 0x90;
-
-    dku::Hook::WriteData(site, patch.data(), patch.size());
-    ::FlushInstructionCache(::GetCurrentProcess(), site, patch.size());
-    ::FlushInstructionCache(::GetCurrentProcess(), cave, code.size());
-    g_lootEmptyGuardCave = cave;
-    INFO("loot empty-guard: site +{:X} -> cave {}, back +{:X}",
-        kRvaLootEmptyGuard, reinterpret_cast<void*>(cave), back - g_moduleBase);
-    return true;
 }
 
 // 调用者探针：记录前若干个唯一返回地址（转成 RVA），用来确认游戏里到底是
@@ -537,11 +511,6 @@ bool Install(const CapMap& caps)
         WARN("loot select write_detour failed; high-level dungeon crash may persist");
         return false;
     }
-    if (!InstallLootEmptyGuard()) {
-        WARN("loot empty-guard failed; high-level dungeon crash may persist");
-        return false;
-    }
-
     // 原生 XP clamp 保留不动（见 kExpectedClamp 处的说明）：不写这个站点。
     const std::uint8_t iconBound = kIconBoundValue;
     const std::uint8_t rosterBound = kRosterBoundValue;

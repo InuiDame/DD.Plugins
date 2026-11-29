@@ -131,7 +131,7 @@ ImageBase `0x140000000`。以下为 RVA，**离线版不同，靠特征码定位
 | `62F01B` | 该资产的加载循环 `inc ebx; cmp ebx,7; jl`，本插件改成 `cmp ebx,21` |
 | `7BB9B0` | `UI::CampaignAssets::Load`，加载等级徽章贴图 |
 | `7BDF6C` | 图标加载循环的 `inc ebx; cmp ebx,7`，本插件改成 `cmp ebx,11`（lvl0–lvl10） |
-| `4D6340` / `4D642A` / `4D64F4` | 加权随机选择（遭遇/掉落表），按 `min<=level<=max` 过滤；`max_level=6` 时 7 级英雄无匹配 entry 导致 `entries[-1]` 越界。本插件把上界 `ja` 改成 NOP，在入口临时把等级压到 6，并在尾部加空候选兜底 |
+| `4D6340` / `4D642A` | 加权随机选择（遭遇/掉落表），按 `min<=level<=max` 过滤；`max_level=6` 时 7 级英雄无匹配 entry 导致 `entries[-1]` 越界。本插件把上界 `ja` 改成 NOP，并在入口 detour 里压级 + 空候选兜底 |
 
 注：`Actor+0x137C` 不是等级字段（实测自定义职业该值为 37），不要据此找缓存等级；
 存档里也没有独立的 `resolveLevel`，等级完全由 XP 实时算出。
@@ -155,10 +155,12 @@ ImageBase `0x140000000`。以下为 RVA，**离线版不同，靠特征码定位
    `campaign/town/roster/rosterelement_res7..20.png` 由 `res6.png` 复制补齐（缺文件只会报占位图）。
 8. detour **只读不写**：按职业上限截断返回的等级；XP 封顶完全交给游戏原生 clamp（见第 4 条）。
    **插件运行时不写任何游戏对象或容器内存**。
-9. 对加权随机选择函数（`4D6340`）做三层加固：把上界过滤 `ja no_match`（`4D642A`）改成 NOP；
-   在入口 detour 里把查询等级临时压到原版上限 6（调用后恢复）；把尾部取 `entries[size-1]`
-   的 `4D64F4` 改成跳到自建 cave，候选为空时退化为第 0 项而不是 `entries[-1]`。
-   7 级英雄若保留原版 `max_level<=6` 过滤，会没有任何 entry 入选，越界崩在 `4D6501`。
+9. 对加权随机选择函数（`4D6340`）做加固：把上界过滤 `ja no_match`（`4D642A`）改成 NOP；
+   在入口 detour 里把查询等级临时压到原版上限 6（调用后恢复），并先只读探测候选数/
+   命中数。若探测发现候选为空，就在 detour 内换用有候选的类别/hash，或退而返回静态
+   零 entry，绝不把空候选交给原函数去取 `entries[-1]`。
+   **不写任何游戏代码尾部、不分配代码 cave**——上一版尾部 cave 会触发 `unknown` 模块
+   BEX64 崩溃，已撤销。7 级英雄若保留原版 `max_level<=6` 过滤，会没有任何 entry 入选；
    6 级及以下行为不变。详见 4.4。
 
 ### 4.1 为什么必须改数据表，而不是改函数
@@ -249,15 +251,17 @@ detour 写对象内存来封顶，而那正是上面说的堆破坏闪退。
    `max_level=6`。英雄 7 级时全部 entry 被跳过，`entries` 为空，函数末尾仍取
    `entries[size-1]` = `entries[-1]`，越界读崩溃。
    **首轮修复**：把等级上界判断 `4D642A` 的 `ja no_match`（`77 05`）改成 2 个 NOP，
-   只保留 `min_level` 下界过滤，7 级英雄按满级 6 的 entry 处理。玩家实测仍崩在同一
-   `4D6501`，说明仅放宽上界不够——候选数组为空还有别的触发条件（类别/hash 不匹配等）。
-   **最终加固**：在 `4D6340` 入口 detour，临时把 `query+0x48` 的等级压到 6 并记录
-   前 12 次调用的候选数/命中数；再把 `4D64F4` 尾部改成 cave，候选数为 0 时用下标 0
-   而不是 -1，从字节层面消灭 `entries[-1]`。日志出现
-   `loot level-filter +4D642A (writeback=true)`、`loot select +4D6340 (detour=true)`、
-   `loot empty-guard: site +4D64F4 -> cave ...` 表示三层都装上。
-   Windows 事件日志是定位此类崩溃的关键：错误模块是 Darkest.exe 而非插件 DLL，
-   偏移落在 exe 代码里，说明是插件改动的等级值触发了游戏原有边界 bug。
+   只保留 `min_level` 下界过滤。玩家实测仍崩在 `4D6501`，说明仅放宽上界不够——
+   候选数组为空还有别的触发条件（类别/hash 不匹配等）。
+   **第二轮（已撤销）**：曾在 `4D64F4` 放代码 cave 做空候选兜底，结果玩家出现
+   BEX64、`unknown` 模块、异常地址落在 cave 基址，属于新的执行页问题，故彻底移除。
+   **当前方案**：在 `4D6340` 入口 detour 临时把 `query+0x48` 的等级压到 6，记录
+   前 12 次调用的候选数/命中数；若候选为空，在 detour 内换用有候选的类别/hash
+   （记 `loot select fallback`），实在没有就返回静态零 entry，从入口保证原函数
+   不会拿到空候选。日志出现 `loot level-filter +4D642A (writeback=true)`、
+   `loot select +4D6340 (detour=true)` 表示补丁装上。
+   Windows 事件日志是定位此类崩溃的关键：错误模块与异常码能区分是游戏边界 bug
+   还是外部代码页问题。
 
 判断方法：`app.log` 能写出几十行说明 DLL 早已加载成功（DLL 在写第一行日志前就注入），
 所以"日志停在第 35 行"不是加载器死循环，而是游戏自身初始化/资源加载阶段的问题。
@@ -270,9 +274,9 @@ detour 写对象内存来封顶，而那正是上面说的堆破坏闪退。
 先看日志 `<游戏根目录>\DDModLoader\log\hero_level_cap.log`：
 
 - 出现 `installed: ... loot level-filter +4D642A (writeback=true), loot select +4D6340 (detour=true)`
-  和 `loot empty-guard: site +4D64F4 -> cave ...` 表示遭遇表三层加固都装上；缺任一层则
-  7 级英雄进地牢仍可能崩（`0xC0000005`，Darkest.exe `4D6501`）。
-  `loot select: ... entries=N matches=M` 记录候选/命中数，`matches=0` 可直接看出为何空表。
+  表示遭遇表加固装上；缺它则 7 级英雄进地牢仍可能崩（`0xC0000005`，Darkest.exe `4D6501`）。
+  `loot select: ... entries=N matches=M` 记录候选/命中数；`matches=0` 会触发
+  `loot select fallback: cat=... -> ...` 或 `using dummy entry`，可直接看出为何空表。
 - 出现 `installed: ... XP clamp NATIVE ... (untouched)` 表示 XP 封顶由游戏原生完成，插件没有 patch 它；
   三处 `writeback=true`（icon / roster / level-change）才说明对应补丁写进去了。
 - `level cap from info: class=xxx cap=7` 表示 info 块被读到了；没有这行说明文件位置/职业名不对。
