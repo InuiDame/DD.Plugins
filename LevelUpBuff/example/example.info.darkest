@@ -1,0 +1,35 @@
+// 示例：英雄升级时附加自定义 buff。
+// 放到你的数据 MOD 里对应职业的文件中，例如：
+//   <你的MOD>/heroes/crusader/crusader.info.darkest
+//
+// 这是游戏可识别的合法块（标识符 + 冒号），游戏自身不认识 level_up_buff 会忽略，
+// 不会影响后面的 resistances / combat_skill 等块；DLL 读取原始文本。
+// 不写这一行时该职业升级没有任何附加 buff。
+
+// 到 2 级和 4 级各加一次 crusader_zeal；.source 用 effect 里同款 bsrc_ 名字。
+level_up_buff: .id "crusader_zeal" .level 2 .level 4 .source bsrc_town_event .sourcedata 0 .stack false
+
+// 每次升级都加，允许重复叠加：.stack 必须显式写 true / false。
+level_up_buff: .id "per_level_vigor" .stack true
+
+// 不同等级加不同 buff：每种 buff 单独一行，各写自己的 .level。
+level_up_buff: .id "buff_for_lv2" .level 2
+level_up_buff: .id "buff_for_lv4" .level 4 .source bsrc_town
+
+// 也可以一行写多条规则：遇到下一个 .id 就收束上一条，效果等价。
+level_up_buff: .id "low_buff" .level 2 .id "high_buff" .level 4
+
+// 一个 .id 后接多个 buff id，它们共用同一组选项。
+level_up_buff: .id "lv2_a" "lv2_b" "lv2_c" .level 2
+
+// 同一个 id 写两遍 = 到该等级时真的加两份（不需要新定义 id）。
+level_up_buff: .id "crusader_zeal" .level 2
+level_up_buff: .id "crusader_zeal" .level 2
+level_up_buff: .id "crusader_zeal" "crusader_zeal" .level 4
+
+// 裸 id 写法也支持等级和来源，不写 .level 就是每次升级都加。
+level_up_buff: another_buff .level 3 .source bsrc_never_again .stack false
+
+resistances: .stun 40% .poison 30% .bleed 30% .disease 30% .move 40% .debuff 30% .death_blow 100% .trap 10%
+
+combat_skill: .id "smite" .level 0 .type "melee" .atk 85% .dmg 0% .crit 0% .launch 21 .target 12 .is_crit_valid True

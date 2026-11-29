@@ -1,0 +1,40 @@
+{
+  "buffs": [
+    {
+      "id": "crusader_zeal",
+      "stat_type": "combat_stat_add",
+      "stat_sub_type": "damage_low",
+      "amount": 0.1,
+      "duration": -1,
+      "duration_type": "till_removed",
+      "source": "town_event",
+      "is_false_rule": false,
+      "rule_type": "always",
+      "force_positive": true
+    },
+    {
+      "id": "per_level_vigor",
+      "stat_type": "combat_stat_add",
+      "stat_sub_type": "max_hp",
+      "amount": 5,
+      "duration": -1,
+      "duration_type": "till_removed",
+      "source": "town_event",
+      "is_false_rule": false,
+      "rule_type": "always",
+      "force_positive": true
+    },
+    {
+      "id": "another_buff",
+      "stat_type": "resistance",
+      "stat_sub_type": "stun",
+      "amount": 0.05,
+      "duration": -1,
+      "duration_type": "till_removed",
+      "source": "town_event",
+      "is_false_rule": false,
+      "rule_type": "always",
+      "force_positive": true
+    }
+  ]
+}
