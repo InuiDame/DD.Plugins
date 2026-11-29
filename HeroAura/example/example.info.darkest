@@ -1,0 +1,5 @@
+; 示例：把它作为 mods/YourMod/heroes/crusader/crusader.info.darkest 的一部分
+; 两个参数可以单独成行，也可以像下面这样写在 battle_modifier: 里
+battle_modifier: .living_other_enemy_buffs "ally_dmg_buff" "ally_prot_buff" .living_hero_buff_instance_ids "enemy_heal_block"
+
+; 完整职业文件仍应有自己的 stats:/combat_skill:/resistances: 等块；本文件只是片段。
