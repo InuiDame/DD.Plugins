@@ -66,7 +66,7 @@ Spotify 助手覆盖 PKCE、授权 URL、state 校验、token 保存与刷新。
 | `bridge_ui_port` | `17322` | 原生控制台 / 浏览器页面读取的 HTTP 端口 |
 | `auto_start_bridge` | `1` | DLL 加载时静默启动随插件部署的桥接；已有桥接则复用 |
 | `show_panel_on_start` | `1` | 启动时显示原生控制台；改 0 后用热键呼出 |
-| `bridge_python` | 空 | Python 解释器绝对路径；留空优先用随包 `bridge/runtime/pythonw.exe`，找不到才退回系统 Python |
+| `bridge_python` | 空 | Python 解释器绝对路径；仅当随包 `bridge/runtime/pythonw.exe` 缺失时才生效，平时留空即可 |
 | `volume` | `0.5` | 本插件播放音量，默认 50%；音量条调整后自动写回 |
 | `lyric_subtitle` | `1` | 歌词走游戏原生风格字幕层；0 = 只在控制台显示 |
 | `lyric_subtitle_position` | `top` | 字幕位置：`top` 屏幕上 / `bottom` 屏幕下 |
@@ -109,7 +109,7 @@ Spotify 助手覆盖 PKCE、授权 URL、state 校验、token 保存与刷新。
 桥接由 DLL 自动从 `<游戏根目录>\mods\MusicPlayer\bridge\bridge.py` 静默启动，
 已有服务则直接复用；游戏退出或空闲 90 秒后自动结束。
 **玩家无需安装 Python**：mod 内自带 `bridge\runtime\`（Python 3.13 嵌入式运行时，约 21 MB），
-DLL 优先用它启动桥接；只有 `bridge_python` 显式指定或 runtime 缺失时才退回系统 Python。
+DLL 总是优先用它启动桥接；只有 runtime 缺失时才按 `bridge_python` 或系统 Python 查找。
 运行时已包含 `_ssl.pyd` 与 OpenSSL 库，可直接访问 HTTPS 平台接口。
 
 **自动获取 cookie**：在控制台点「登录网易云」或「登录 QQ」后，会用**独立的浏览器用户配置**
