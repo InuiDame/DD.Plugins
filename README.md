@@ -15,6 +15,7 @@
 | `HeroLevelCap` | `hero_level_cap` | 在英雄职业 `*.info.darkest` 里用 `level_cap: .max N` 按职业设置等级上限（缺省 6） | [HeroLevelCap/README.md](HeroLevelCap/README.md) |
 | `HeroAura` | `hero_aura` | 让英雄职业 info 也能用 `.living_other_enemy_buffs` / `.living_hero_buff_instance_ids` 两个光环参数 | [HeroAura/README.md](HeroAura/README.md) |
 | `ScrollWheel` | `scroll_wheel` | 给无原生滚轮的界面补滚轮（**v10：纯滚动 + 无外溢裁剪，不画任何 UI**；事件泵 cave + 独立 tick 线程 + 布局数据补丁 + 连续平滑滚动；`r8` 面板 gate + `param_5` 行号只裁滚出网格上沿的格子；自绘滚动条已移除，饰品库用原生条；v10 已实机验收通过；**v11.2**：修 ASLR 判据（cave 改用运行时 vtable）与补给预翻页（`gate_wheel_by_panel` 面板门控）；独立 `guild_scroll` 开关、默认关闭；20:15 实机验收补给门控 / v10 回归 / 工会滚轮全部通过，见 ScrollWheel/README.md §8.4 与 p31） | [ScrollWheel/README.md](ScrollWheel/README.md) |
+| `MusicPlayer` | `MusicPlayer` | 音乐播放器 MVP：IAT hook 静音游戏音乐总线、独立 FMOD 播放本地音频、本地桥接协议与浏览器配套窗口；在线平台仅接口骨架，默认关闭、不部署 | [MusicPlayer/README.md](MusicPlayer/README.md) |
 
 ## 目录结构
 
@@ -28,6 +29,7 @@ DD.Plugins/
 ├─ HeroAura/           插件：英雄 info 光环参数（友方/敌方光环）
 ├─ SpineFix/           插件：spine 2.1 时间线与混合模式修补（切片显隐、层级、加法/正片叠底/滤色）
 ├─ ScrollWheel/        插件：给无原生滚轮的界面加鼠标滚轮（v11.2，补给/背包已验收 + 工会实验性 + 面板门控，不画 UI）
+├─ MusicPlayer/        插件：音乐播放器 MVP（游戏侧 DLL + bridge/ 本地桥接服务 + 浏览器配套窗口）
 ├─ PluginTemplate/     新插件模板，由 !new.ps1 复制
 ├─ xmake/              公共构建规则 plugin.lua、Plugin.h 模板、版本资源
 ├─ xmake.lua           工程入口，自动包含各插件目录

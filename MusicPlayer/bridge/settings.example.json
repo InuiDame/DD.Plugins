@@ -1,0 +1,26 @@
+{
+  "library_path": "C:/Users/Admin/Music",
+  "providers": {
+    "netease": {
+      "enabled": false,
+      "cookie": ""
+    },
+    "qq": {
+      "enabled": false,
+      "cookie": ""
+    },
+    "spotify": {
+      "enabled": false,
+      "client_id": "",
+      "client_secret": "",
+      "redirect_uri": "http://127.0.0.1:17322/api/spotify/callback",
+      "access_token": "",
+      "refresh_token": "",
+      "token_expires_at": 0
+    },
+    "apple": {
+      "enabled": false,
+      "country": "us"
+    }
+  }
+}

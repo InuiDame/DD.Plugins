@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""桥接离线单测：mock HTTP，不发真实请求、不碰账号、不启动服务。"""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import providers as P  # noqa: E402
+
+FAILURES: list[str] = []
+
+
+def check(condition: bool, name: str) -> None:
+    if condition:
+        print("PASS:", name)
+    else:
+        FAILURES.append(name)
+        print("FAIL:", name)
+
+
+class FakeCache(P.Cache):
+    def __init__(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="mpcache_"))
+        self.calls: list[tuple[str, str, str]] = []
+
+    def fetch(self, source: str, track_id: str, url: str, get=P.http_get) -> str:
+        self.calls.append((source, track_id, url))
+        if "BAD" in url:
+            raise RuntimeError("音频下载失败: mock")
+        return str(self.root / f"{source}_{track_id}.mp3")
+
+
+def main() -> None:
+    # ---- 网易云搜索 ----
+    netease_payload = json.dumps(
+        {"result": {"songs": [{"id": 123, "name": "Song A", "artists": [{"name": "Artist X"}]}]}}
+    ).encode()
+    get = lambda url, headers=None, timeout=10: netease_payload  # noqa: E731
+    post = lambda url, data, headers=None, timeout=10: netease_payload  # noqa: E731
+    cache = FakeCache()
+    ne = P.NeteaseProvider({"providers": {"netease": {"enabled": True}}}, set(), cache, get, post)
+    tracks = ne.search("query")
+    check(len(tracks) == 1 and tracks[0]["title"] == "Song A", "netease search parses title")
+    check(tracks[0]["artist"] == "Artist X" and tracks[0]["source"] == "netease", "netease search parses artist/source")
+
+    # ---- 网易云播放 URL + 缓存 ----
+    url_payload = json.dumps({"data": [{"id": 123, "url": "https://music.126.net/a.mp3"}]}).encode()
+    ne2 = P.NeteaseProvider(
+        {"providers": {"netease": {"enabled": True, "cookie": "MUSIC_U=fake"}}}, set(), cache,
+        get, lambda url, data, headers=None, timeout=10: url_payload,
+    )
+    path = ne2.resolve(tracks[0])
+    check(path.endswith("netease_123.mp3"), "netease resolve returns cached path")
+    check(cache.calls[-1][2] == "https://music.126.net/a.mp3", "netease resolve uses returned url")
+
+    # ---- 网易云无版权：明确失败，不假装能播 ----
+    ne3 = P.NeteaseProvider(
+        {"providers": {"netease": {"enabled": True}}}, set(), cache, get,
+        lambda url, data, headers=None, timeout=10: json.dumps({"data": [{"id": 123, "url": None}]}).encode(),
+    )
+    check(ne3.resolve(tracks[0]) == "" and "版权" in ne3.hint(), "netease no-url gives explicit hint")
+
+    # ---- Apple iTunes 搜索 + 预览 ----
+    apple_payload = json.dumps(
+        {"resultCount": 1, "results": [{"trackId": 9, "trackName": "Apple Song", "artistName": "Apple Artist", "previewUrl": "https://itunes/9.m4a"}]}
+    ).encode()
+    ap = P.AppleProvider({"providers": {"apple": {"enabled": True, "country": "us"}}}, set(), cache,
+                         lambda url, headers=None, timeout=10: apple_payload, get)
+    at = ap.search("query")
+    check(len(at) == 1 and at[0]["title"] == "Apple Song", "apple search parses result")
+    check(ap.resolve(at[0]).endswith("apple_9.mp3"), "apple resolve uses preview url")
+    check(cache.calls[-1][2] == "https://itunes/9.m4a", "apple preview url passed to cache")
+
+    # ---- Spotify token + 搜索 + 预览 ----
+    token_payload = json.dumps({"access_token": "TOKEN"}).encode()
+    spotify_payload = json.dumps(
+        {"tracks": {"items": [{"id": "s1", "name": "Spotify Song", "artists": [{"name": "S Artist"}], "preview_url": "https://spotify/preview.mp3"}]}}
+    ).encode()
+    def sp_get(url, headers=None, timeout=10):
+        if "api.spotify.com" in url:
+            check((headers or {}).get("Authorization") == "Bearer TOKEN", "spotify uses bearer token")
+            return spotify_payload
+        return b""
+    sp = P.SpotifyProvider(
+        {"providers": {"spotify": {"enabled": True, "client_id": "id", "client_secret": "secret"}}},
+        set(), cache, sp_get, lambda url, data, headers=None, timeout=10: token_payload,
+    )
+    st = sp.search("query")
+    check(len(st) == 1 and st[0]["title"] == "Spotify Song", "spotify search parses track")
+    check(sp.resolve(st[0]).endswith("spotify_s1.mp3"), "spotify resolve uses preview url")
+
+    # ---- QQ 搜索解析（musicu.fcg 结构）----
+    qq_payload = json.dumps(
+        {"req": {"code": 0, "data": {"body": {"song": {"list": [{"songmid": "MID1", "songname": "QQ Song", "singer": [{"name": "Q Artist"}]}]}}}}}
+    ).encode()
+    qq = P.QQProvider({"providers": {"qq": {"enabled": True}}}, set(), cache,
+                      lambda url, headers=None, timeout=10: qq_payload, get)
+    qt = qq.search("query")
+    check(len(qt) == 1 and qt[0]["id"] == "MID1", "qq search parses songmid")
+    check(qt[0]["artist"] == "Q Artist", "qq search parses artist")
+
+    # ---- 空结果明确提示 ----
+    empty = P.QQProvider({"providers": {"qq": {"enabled": True}}}, set(), cache,
+                         lambda url, headers=None, timeout=10: b'{"req":{"code":0,"data":{"body":{"song":{"list":[]}}}}}', get)
+    check(empty.search("x") == [] and "空" in empty.hint(), "qq empty result gives explicit hint")
+
+    # ---- 未启用时不发请求 ----
+    def forbidden(*args, **kwargs):
+        raise AssertionError("disabled provider must not call network")
+    off = P.NeteaseProvider({"providers": {"netease": {"enabled": False}}}, set(), cache, forbidden, forbidden)
+    check(off.search("x") == [] and off.resolve({"id": "1"}) == "", "disabled provider does not call network")
+
+    # ---- 缓存路径稳定 ----
+    c = P.Cache(Path(tempfile.mkdtemp(prefix="mpcache2_")))
+    p1 = c.path_for("netease", "1", "https://x/a.mp3")
+    p2 = c.path_for("netease", "1", "https://x/a.mp3")
+    check(p1 == p2 and p1.suffix == ".mp3", "cache path stable with extension")
+
+    # ---- QQ 账号收藏：cookie 解析 uin / 我喜欢歌单 / vkey 响应键 ----
+    qq_cookie = "ts_uid=1; uin=928231678; qqmusic_key=KEY"
+    profile_payload = json.dumps({
+        "code": 0,
+        "data": {
+            "mymusic": [{"title": "我喜欢", "id": "3004628682", "subtitle": "2首歌曲"}],
+            "mydiss": {"list": [{"dissid": 8538800335, "title": "自建歌单"}]},
+        },
+    }).encode()
+    fav_payload = json.dumps({
+        "code": 0,
+        "cdlist": [{"total_song_num": 2, "songlist": [
+            {"songmid": "M1", "songname": "Fav 1", "singer": [{"name": "A"}]},
+            {"songmid": "M2", "songname": "Fav 2", "singer": [{"name": "B"}, {"name": "C"}]},
+        ]}],
+    }).encode()
+    vkey_payload = json.dumps({
+        "code": 0,
+        "req": {"code": 0, "data": {"sip": ["https://stream.qqmusic.qq.com/"], "midurlinfo": [
+            {"songmid": "M1", "vkey": "VK", "purl": "C400M1.m4a?vkey=VK"},
+        ]}},
+    }).encode()
+
+    def qq_get(url, headers=None, timeout=10):
+        check("Cookie" in (headers or {}), "qq account requests carry login cookie")
+        if "fcg_get_profile_homepage" in url:
+            return profile_payload
+        if "fcg_ucc_getcdinfo_byids_cp" in url:
+            return fav_payload
+        if "musicu.fcg" in url:
+            return vkey_payload
+        return b"{}"
+
+    qa = P.QQProvider(
+        {"providers": {"qq": {"enabled": True, "cookie": qq_cookie}}}, set(), cache, qq_get, get,
+    )
+    check(qa.account_uin() == "928231678", "qq parses uin from login cookie")
+    check(len(qa.playlists()) == 2 and qa.playlists()[0]["id"] == "3004628682", "qq lists 我喜欢 and created playlists")
+    favs = qa.user_favorites()
+    check([t["id"] for t in favs] == ["M1", "M2"], "qq reads account favorite tracks")
+    check(favs[1]["artist"] == "B, C" and qa.account_info["total"] == 2, "qq favorite artist and total parsed")
+    check("已读取" in qa.hint(), "qq favorite load gives explicit hint")
+    check(qa.resolve(favs[0]).endswith("qq_M1.mp3"), "qq resolve handles req response key")
+    check(cache.calls[-1][2].startswith("https://stream.qqmusic.qq.com/C400M1.m4a"), "qq resolve builds stream url")
+
+    # ---- 收藏快照兼容普通 dict（从 favorites.json 读回的数据）----
+    import bridge as B
+    app = object.__new__(B.MusicApp)
+    app.current = None
+    app.playing = False
+    app.volume = 0.85
+    app.last_hint = ""
+    app.current_source = "local"
+    app.providers = {}
+    app.spotify_device = ""
+    app.spotify_control = {}
+    app.spotify_external = False
+    app.favorites = {"N1"}
+    app.tracks = [{"id": "N1", "title": "Fav", "artist": "A"}, B.Track.make("L1", "Local", "B", "local")]
+    snap = app.snapshot()
+    check(snap["tracks"][0]["label"] == "★ Fav — A" and snap["tracks"][1]["label"] == "   Local — B",
+          "snapshot renders plain dict favorites safely")
+
+    # ---- 音量：value= 绝对、delta= 相对；状态推送下发音量给游戏侧 ----
+    import threading as _lock_mod
+    app._conn_lock = _lock_mod.Lock()
+    app._conn = None
+    app._state_lock = _lock_mod.Lock()
+    app.volume = 0.5
+    app.handle_action("volume", {"value": ["0.30"]})
+    check(abs(app.volume - 0.30) < 1e-6, "http volume value sets absolute level")
+    app.handle_action("volume", {"delta": ["0.25"]})
+    check(abs(app.volume - 0.55) < 1e-6, "http volume delta adjusts relative level")
+    app.handle_action("volume", {"delta": ["-2.0"]})
+    check(app.volume == 0.0, "http volume delta clamps low")
+    app.volume = 0.4
+    sent: list[str] = []
+    class FakeConn:
+        def sendall(self, data: bytes) -> None:
+            sent.append(data.decode("utf-8"))
+    app._conn = FakeConn()
+    app.on_plugin_message({"cmd": "volume", "arg": "0.1"})
+    check(len(sent) == 1 and json.loads(sent[0].strip())["volume"] > 0.49,
+          "volume change pushes status with volume to plugin")
+    app._conn = None
+
+    # ---- 选中 QQ 点收藏：账号收藏与本地收藏合并 ----
+    app2 = object.__new__(B.MusicApp)
+    app2.current_source = "local"
+    app2.providers = {"qq": qa, "local": object()}
+    app2.favorites = {"LOCAL1"}
+    app2.favorite_tracks = {"LOCAL1": B.Track.make("LOCAL1", "Local Fav", "L", "local")}
+    app2.tracks = [B.Track.make("OLD", "Old", "O", "local")]
+    app2.last_hint = ""
+    app2.show_favorites("qq")
+    check([t["id"] for t in app2.tracks] == ["M1", "M2", "LOCAL1"],
+          "qq favorites merge with local favorites")
+
+    app3 = object.__new__(B.MusicApp)
+    app3.current = None
+    app3.playing = False
+    app3.volume = 0.85
+    app3.last_hint = ""
+    app3.current_source = "qq"
+    app3.providers = {}
+    app3.favorites = set()
+    app3.spotify_external = False
+    app3.account_favorite_ids = {"M1"}
+    app3.tracks = [{"id": "M1", "title": "Fav 1", "artist": "A"}, {"id": "X", "title": "X", "artist": "Y"}]
+    snap3 = app3.snapshot()
+    check(snap3["tracks"][0]["label"].startswith("★") and snap3["tracks"][1]["label"].startswith("   "),
+          "qq account favorites are starred in list")
+
+    # ---- QQ 搜索字段兼容 mid/name + 会员标记 pay.pay_play ----
+    search_list = [
+        {"mid": "MID2", "name": "Free Song", "singer": [{"name": "S"}], "pay": {"pay_play": 0}},
+        {"mid": "MID3", "name": "VIP Song", "singer": [{"name": "S"}],
+         "pay": {"pay_play": 1}, "action": {"msgpay": 6}},
+    ]
+    search_payload = json.dumps({"req": {"code": 0, "data": {"body": {"song": {"list": search_list}}}}}).encode()
+    qs = P.QQProvider({"providers": {"qq": {"enabled": True}}}, set(), cache,
+                      lambda url, headers=None, timeout=10: search_payload, get)
+    st2 = qs.search("query")
+    check([t["id"] for t in st2] == ["MID2", "MID3"], "qq search parses mid/name fallback fields")
+    check(st2[0]["vip"] is False and st2[1]["vip"] is True, "qq search marks vip track via pay_play")
+
+    # ---- QQ 解析优先请求 M500 MP3（FMOD 不支持 M4A）----
+    seen_filenames: list[str] = []
+    def vkey_mp3_get(url, headers=None, timeout=10):
+        import urllib.parse as up
+        data = json.loads(up.parse_qs(up.urlparse(url).query)["data"][0])
+        fn = (data["req"]["param"].get("filename") or [""])[0]
+        seen_filenames.append(fn)
+        purl = f"{fn}?vkey=VK" if fn.startswith("M500") else ""
+        return json.dumps({"req": {"code": 0, "data": {"sip": ["https://stream.qqmusic.qq.com/"],
+                        "midurlinfo": [{"purl": purl, "vkey": "VK"}]}}}).encode()
+    qm = P.QQProvider({"providers": {"qq": {"enabled": True, "cookie": "uin=928231678"}}}, set(), cache,
+                      vkey_mp3_get, get)
+    mp3_path = qm.resolve({"id": "MID9", "vip": False})
+    check(seen_filenames and seen_filenames[-1] == "M500MID9.mp3", "qq resolve requests M500 mp3 filename")
+    check(mp3_path.endswith(".mp3") and cache.calls[-1][2].startswith("https://stream.qqmusic.qq.com/M500"),
+          "qq resolve uses MP3 stream url for FMOD")
+
+    # ---- QQ 会员曲目无 MP3 直链时给出明确提示 ----
+    qvip = P.QQProvider({"providers": {"qq": {"enabled": True, "cookie": "uin=928231678"}}}, set(), cache,
+                        lambda url, headers=None, timeout=10: json.dumps({"req": {"code": 0, "data": {"midurlinfo": []}}}).encode(), get)
+    check(qvip.resolve({"id": "V1", "vip": True}) == "" and "会员" in qvip.hint(),
+          "qq vip track without mp3 gives member hint")
+
+    # ---- QQ vip_status：vip=0 非会员 / vip=1 会员 ----
+    def vip_get_factory(vip_flag):
+        def g(url, headers=None, timeout=10):
+            return json.dumps({"req": {"code": 0, "data": {"identity": {"vip": vip_flag, "level": 3, "HugeVip": 0,
+                        "overdate": "2026-11-13"}}}}).encode()
+        return g
+    qn = P.QQProvider({"providers": {"qq": {"enabled": True, "cookie": "uin=928231678"}}}, set(), cache,
+                      vip_get_factory(0), get)
+    sn = qn.vip_status()
+    check(sn["known"] and not sn["is_vip"] and sn["label"] == "QQ 非会员", "qq vip_status detects non-member")
+    qy = P.QQProvider({"providers": {"qq": {"enabled": True, "cookie": "uin=928231678"}}}, set(), cache,
+                      vip_get_factory(1), get)
+    check(qy.vip_status()["is_vip"], "qq vip_status detects member")
+
+    # ---- 会员曲目策略：自动跳过 + 双击提示 ----
+    class FakeVipProvider:
+        def vip_status(self): return {"label": "QQ 非会员", "is_vip": False, "known": True}
+        def hint(self): return "需要会员"
+        def credential(self): return {"enabled": True}
+    class FakePlayProvider:
+        def __init__(self): self.played = []
+        def vip_status(self): return {"label": "QQ 非会员", "is_vip": False, "known": True}
+        def resolve(self, track): return r"C:\cache\fake.mp3"
+        def hint(self): return ""
+
+    app4 = object.__new__(B.MusicApp)
+    app4.current_source = "local"
+    app4.providers = {"local": FakePlayProvider(), "qq": FakeVipProvider()}
+    app4.tracks = [B.Track.make("F1", "Free", "A", "local"),
+                   B.Track(id="V1", title="Vip", artist="B", source="local", vip=True),
+                   B.Track.make("F2", "Free2", "C", "local")]
+    app4.current = None; app4.playing = False; app4.volume = 0.85; app4.last_hint = ""
+    app4.spotify_device = ""; app4.spotify_control = {}; app4.spotify_external = False
+    app4.favorites = set(); app4.favorite_tracks = {}; app4.account_favorite_ids = set()
+    import threading as _threading
+    app4._conn_lock = _threading.Lock()
+    app4._conn = None
+    app4._state_lock = _threading.Lock()
+    check(app4._is_vip_locked(app4.tracks[1]) and not app4._is_vip_locked(app4.tracks[0]),
+          "member track locked when account non-member")
+    # 双击会员曲目 → 提示，不播放
+    app4.play_track(app4.tracks[1], explicit=True)
+    check("会员" in app4.last_hint and app4.current is None, "explicit vip double-click gives no-member hint")
+    # 自动切歌：从 F1 下一首应跳过 V1 到 F2
+    app4.current = app4.tracks[0]
+    app4.play_track = lambda t, explicit=False: setattr(app4, "_last_played", t["id"])
+    app4._step(1)
+    check(getattr(app4, "_last_played", "") == "F2", "auto next skips member track")
+
+    # ---- snapshot 带 vip 标记与 [会员] 前缀 ----
+    app4.current_source = "qq"; app4.providers["qq"] = FakeVipProvider()
+    app4.tracks = [B.Track(id="V2", title="Badge", artist="X", source="qq", vip=True)]
+    app4.favorites = set(); app4.favorite_tracks = {}; app4.account_favorite_ids = set()
+    snap4 = app4.snapshot()
+    check(snap4["vip"]["label"] == "QQ 非会员" and snap4["tracks"][0]["vip"] is True,
+          "snapshot exposes per-source vip status and track vip flag")
+    check("[会员]" in snap4["tracks"][0]["label"], "snapshot shows [会员] badge in track label")
+
+    # ---- 歌词解析与 15 秒错误提示 ----
+    lines = B.parse_lrc("[ar:歌手]\n[00:01.20]第一行\n[01:02]第二行\n[00:00.50]前奏后\n")
+    check(len(lines) == 3 and lines[0][0] == 500, "parse_lrc sorts stamps and skips metadata")
+    check(B.lyric_at(lines, 0) == "" and B.lyric_at(lines, 600) == "前奏后"
+          and B.lyric_at(lines, 62000) == "第二行", "lyric_at selects current line")
+    app4.set_hint("播放失败", B.ERROR_HINT_TTL_SEC)
+    check(app4.current_hint() == "播放失败", "error hint visible immediately")
+    app4.hint_until = time.monotonic() - 1
+    app4.error_until = time.monotonic() - 1
+    check(app4.current_hint() == "", "error hint expires after 15 seconds")
+    app4.lyrics = lines; app4.pos_ms = 1000; app4.lyric_line = "前奏后"
+    snap5 = app4.snapshot()
+    check(snap5["lyric"] == "前奏后" and snap5["pos_ms"] == 1000, "snapshot exposes lyric line and position")
+
+    # ---- 常驻信息提示不再冒充播放错误盖住歌词 ----
+    app4.set_hint("已读取 QQ 账号「我喜欢」3496/3524 首")
+    snap6 = app4.snapshot()
+    check(snap6["hint"].startswith("已读取") and snap6["error"] == "" and snap6["lyric"] == "前奏后",
+          "persistent info hint stays in panel but never suppresses lyric subtitle")
+    app4.set_hint("播放失败", B.ERROR_HINT_TTL_SEC)
+    snap7 = app4.snapshot()
+    check(snap7["error"] == "播放失败", "timed play error is exposed separately for subtitle layer")
+    app4.hint_until = time.monotonic() - 1
+    app4.error_until = time.monotonic() - 1
+    check(app4.current_error() == "", "timed play error expires after 15 seconds")
+
+    # ---- 保存确认只留在播放器，绝不占用歌词/字幕层 ----
+    app4.set_hint("设置已保存并生效", 8.0, panel_only=True)
+    snap_save = app4.snapshot()
+    check(snap_save["hint"] == "设置已保存并生效" and snap_save["error"] == "",
+          "save confirmation stays in player only")
+
+    # ---- 播放器设置：默认音量 50% + UI 开关持久化 ----
+    original_settings_path = B.SETTINGS_PATH
+    temp_settings = Path(tempfile.mkdtemp(prefix="mpui_")) / "settings.json"
+    temp_settings.write_text(json.dumps({"providers": {"qq": {"enabled": True}}}), encoding="utf-8")
+    try:
+        B.SETTINGS_PATH = temp_settings
+        app4.settings = json.loads(temp_settings.read_text(encoding="utf-8"))
+        app4.ui_settings = {"mute_game_music": True, "lyric_subtitle": True,
+                            "lyric_position": "top", "show_panel_on_start": True,
+                            "auto_start_bridge": True}
+        app4.set_volume(0.5)
+        saved = json.loads(temp_settings.read_text(encoding="utf-8"))
+        check(abs(saved["ui"]["default_volume"] - 0.5) < 1e-6, "volume 50% persists as new default")
+        app4.handle_action("settings", {
+            "lyric_subtitle": ["0"], "lyric_position": ["bottom"], "qq.enabled": ["1"]
+        })
+        saved = json.loads(temp_settings.read_text(encoding="utf-8"))
+        check(saved["ui"]["lyric_subtitle"] is False and saved["ui"]["lyric_position"] == "bottom",
+              "UI settings persist to settings.json")
+        snap8 = app4.snapshot()
+        check(snap8["settings"]["lyric_subtitle"] is False and snap8["settings"]["lyric_position"] == "bottom",
+              "snapshot exposes UI settings for live plugin apply")
+    finally:
+        B.SETTINGS_PATH = original_settings_path
+
+    print("== ALL PASS ==" if not FAILURES else f"{len(FAILURES)} FAILURES")
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

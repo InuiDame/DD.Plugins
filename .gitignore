@@ -31,3 +31,9 @@ extern/
 *.7z
 Thumbs.db
 Desktop.ini
+
+# MusicPlayer 的本地状态：凭据、账号收藏与音频缓存不入库
+MusicPlayer/bridge/settings.json
+MusicPlayer/bridge/favorites.json
+MusicPlayer/bridge/cache/
+MusicPlayer/bridge/__pycache__/
