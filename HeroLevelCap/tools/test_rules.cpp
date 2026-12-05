@@ -2,6 +2,7 @@
 // 离线 PASS 不代表运行时生效，见 README 的验证层级说明。
 
 #include "Rules.h"
+#include "Utf8Path.h"
 
 #include <cstdio>
 #include <filesystem>
@@ -87,6 +88,39 @@ int main()
         CHECK(CapForClass(caps, "vestal") == kDefaultCap);
         std::error_code ec;
         std::filesystem::remove(path, ec);
+    }
+
+    Section("2b. non-ASCII path scan");
+    {
+        // 硬验证 UTF-8 输出：旧 path.string() 在中文 ACP(936) 下给 GBK 字节，
+        // 与预期 UTF-8 序列不同；任何代码页下都能抓到 ACP 窄化。
+        const std::string expected = "D:\\\xE6\xB8\xB8\xE6\x88\x8F\\heroes";  // D:\游戏\heroes
+        CHECK(DdPath::Utf8(std::filesystem::path(L"D:\\\u6E38\u620F\\heroes")) == expected);
+    }
+    {
+        // 回归：path.string() 走系统 ACP，玩家路径含中文/日文字符时抛
+        // filesystem_error，导致整个规则扫描中断。
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path root = fs::temp_directory_path() / L"dd_cap_路径_アイウ";
+        const fs::path classDir = root / "heroes" / L"勇士_アイウ";
+        fs::create_directories(classDir, ec);
+        CHECK(!ec);
+        const fs::path info = classDir / L"勇士_アイウ.info.darkest";
+        {
+            std::ofstream out(info, std::ios::binary | std::ios::trunc);
+            out << "level_cap: .max 12\n";
+        }
+        CapMap caps;
+        bool threw = false;
+        try {
+            LoadRules(root.wstring(), caps);
+        } catch (...) {
+            threw = true;
+        }
+        CHECK(!threw);
+        CHECK(CapForClass(caps, DdPath::ToUtf8(L"勇士_アイウ")) == 12);
+        fs::remove_all(root, ec);
     }
 
     Section("3. threshold extension");

@@ -368,6 +368,14 @@ detour 写对象内存来封顶，而那正是上面说的堆破坏闪退。
 - 日志出现 `build: hardened ...` 表示跑的是加固版；若停在 `worker: installing hooks`
   而没有任何 `installed:`，把日志末尾几行反馈即可定位。
 
+### 非 ASCII 路径的 Unicode 窄化（2026-12-05）
+
+`std::filesystem::path::string()` 走系统 ACP 代码页。玩家路径含中文/日文等字符时，
+递归扫描 info 会抛 `filesystem_error`（`No mapping for the Unicode character exists
+in the target multi-byte code page.`，错误码 1113），等级上限规则全部丢失（日志里
+表现为主线程异常兜底告警，不闪退）。已改为宽字符比较路径组件、UTF-8 存职业 id
+与日志路径（`Utf8Path.h`），离线单测新增非 ASCII 路径扫描用例。
+
 ## 7. 回退
 
 删除数据 MOD 里的 `level_cap:` 行并重启游戏即可恢复 6 级上限；不需要删 DLL。

@@ -2,6 +2,7 @@
 #include "Hooks.h"
 #include "Rules.h"
 #include "TrayIcons.h"
+#include "Utf8Path.h"
 
 namespace {
 
@@ -30,12 +31,13 @@ void RunWorker()
     ::Sleep(50);
 
     const auto root = GetGameRoot();
-    INFO("worker: game root {}", root.string());
+    INFO("worker: game root {}", DdPath::Utf8(root));
     const auto cfgPath = root / "DDModLoader" / "cfg" / "hero_aura.cfg";
 
     HeroAura::Config::Data cfg;
-    if (!HeroAura::Config::Load(cfgPath.string(), cfg)) {
-        WARN("cannot load/generate cfg, using built-in defaults: {}", cfgPath.string());
+    // 传宽路径：cfg 目录位于玩家安装路径下，可能含非 ACP 字符。
+    if (!HeroAura::Config::Load(cfgPath.wstring(), cfg)) {
+        WARN("cannot load/generate cfg, using built-in defaults: {}", DdPath::Utf8(cfgPath));
     }
     if (cfg.debug) dku::Logger::EnableDebug();
     if (!cfg.enabled) {

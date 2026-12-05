@@ -1,4 +1,5 @@
 #include "Config.h"
+#include "Utf8Path.h"
 
 #include <algorithm>
 #include <cctype>
@@ -53,25 +54,27 @@ bool ParseBool(const std::string& value, bool& out)
 
 }  // namespace
 
-bool Load(const std::string& path, Data& data)
+bool Load(const std::wstring& path, Data& data)
 {
+    const std::filesystem::path p(path);
+    const std::string display = DdPath::Utf8(p);
+
     std::error_code ec;
-    if (!std::filesystem::exists(std::filesystem::path(path), ec)) {
-        std::filesystem::path p(path);
+    if (!std::filesystem::exists(p, ec)) {
         if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
         if (!out) {
-            WARN("cannot create cfg template: {}", path);
+            WARN("cannot create cfg template: {}", display);
             return false;
         }
         out << kTemplate;
-        INFO("cfg template written: {}", path);
+        INFO("cfg template written: {}", display);
         return true;  // 用内置默认值
     }
 
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(p, std::ios::binary);
     if (!in) {
-        WARN("cannot read cfg: {}", path);
+        WARN("cannot read cfg: {}", display);
         return false;
     }
 

@@ -1,4 +1,5 @@
 #include "Rules.h"
+#include "Utf8Path.h"
 
 #include <algorithm>
 #include <charconv>
@@ -85,8 +86,9 @@ bool ReadTextFile(const std::wstring& path, std::string& out)
 
 bool HasHeroesComponent(const std::filesystem::path& p)
 {
+    // 宽字符比较：part.string() 遇到 ACP 无法表示的字符会抛 filesystem_error。
     for (const auto& part : p) {
-        if (EqualsNoCase(part.string(), "heroes")) return true;
+        if (DdPath::EqualsNoCaseWide(part.native(), L"heroes")) return true;
     }
     return false;
 }
@@ -147,7 +149,7 @@ void ParseInfoFile(const std::wstring& path, const std::string& classId, CapMap&
             const std::string id = Lower(classId);
             caps[id] = parsed.cap;
             INFO("level cap from info: class={} cap={} path={}", id, parsed.cap,
-                std::filesystem::path(path).string());
+                DdPath::Utf8(std::filesystem::path(path)));
         }
     }
 }
@@ -160,13 +162,14 @@ void ScanHeroesRoot(const std::wstring& root, CapMap& caps)
         if (ec) break;
         const auto& path = it->path();
         if (!it->is_regular_file(ec)) continue;
-        const std::string name = path.filename().string();
-        if (name.size() < 13 || name.compare(name.size() - 13, 13, ".info.darkest") != 0) continue;
+        const std::wstring name = path.filename().wstring();
+        if (!DdPath::EndsWithNoCaseWide(name, L".info.darkest")) continue;
         if (!HasHeroesComponent(path)) continue;
 
         // 职业名取文件所在目录名（ heroes/<class>/<class>.info.darkest ），和游戏一致。
-        std::string classId = path.parent_path().filename().string();
-        if (classId.empty()) classId = path.stem().string();
+        // 统一按 UTF-8 存，避免 ACP 窄化抛异常。
+        std::string classId = DdPath::ToUtf8(path.parent_path().filename().wstring());
+        if (classId.empty()) classId = DdPath::ToUtf8(path.stem().wstring());
         ParseInfoFile(path.wstring(), classId, caps);
     }
 }

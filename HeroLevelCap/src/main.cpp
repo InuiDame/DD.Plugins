@@ -1,4 +1,5 @@
 #include "Hooks.h"
+#include "Utf8Path.h"
 
 namespace {
 
@@ -34,7 +35,7 @@ std::wstring FindGameRoot(const std::wstring& exeDir)
 void OnAttach(HMODULE self)
 {
     const std::wstring gameRoot = FindGameRoot(ModuleDir(nullptr));
-    INFO("HeroLevelCap loading, game root: {}", std::filesystem::path(gameRoot).string());
+    INFO("HeroLevelCap loading, game root: {}", DdPath::Utf8(std::filesystem::path(gameRoot)));
 
     HeroLevelCap::CapMap caps;
     HeroLevelCap::LoadRules(gameRoot, caps);

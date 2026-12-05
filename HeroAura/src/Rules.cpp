@@ -1,4 +1,5 @@
 #include "Rules.h"
+#include "Utf8Path.h"
 
 #include <algorithm>
 #include <charconv>
@@ -82,17 +83,16 @@ bool ReadTextFile(const std::wstring& path, std::string& out)
 
 bool HasHeroesComponent(const std::filesystem::path& p)
 {
+    // 宽字符比较：part.string() 遇到 ACP 无法表示的字符会抛 filesystem_error。
     for (const auto& part : p) {
-        if (EqualsNoCase(part.string(), "heroes")) return true;
+        if (DdPath::EqualsNoCaseWide(part.native(), L"heroes")) return true;
     }
     return false;
 }
 
-bool EndsWithInfoDarkest(const std::string& name)
+bool EndsWithInfoDarkest(const std::wstring& name)
 {
-    constexpr std::string_view suffix = ".info.darkest";
-    return name.size() >= suffix.size() &&
-           EqualsNoCase(std::string_view(name).substr(name.size() - suffix.size()), suffix);
+    return DdPath::EndsWithNoCaseWide(name, L".info.darkest");
 }
 
 void ScanHeroesRoot(const std::wstring& root, AuraMap& rules)
@@ -103,12 +103,13 @@ void ScanHeroesRoot(const std::wstring& root, AuraMap& rules)
         if (ec) break;
         const auto& path = it->path();
         if (!it->is_regular_file(ec)) continue;
-        const std::string name = path.filename().string();
+        const std::wstring name = path.filename().wstring();
         if (!EndsWithInfoDarkest(name)) continue;
         if (!HasHeroesComponent(path)) continue;
 
-        std::string classId = path.parent_path().filename().string();
-        if (classId.empty()) classId = path.stem().string();
+        // 职业 id 统一按 UTF-8 存；游戏的哈希也是按 info 文件字节算的。
+        std::string classId = DdPath::ToUtf8(path.parent_path().filename().wstring());
+        if (classId.empty()) classId = DdPath::ToUtf8(path.stem().wstring());
 
         std::string text;
         if (!ReadTextFile(path.wstring(), text)) continue;
@@ -122,7 +123,7 @@ void ScanHeroesRoot(const std::wstring& root, AuraMap& rules)
         rules[id] = std::move(parsed);
         if (hasAura) {
             INFO("hero aura from info: class={} friendly={} hostile={} path={}",
-                id, friendlyCount, hostileCount, path.string());
+                id, friendlyCount, hostileCount, DdPath::Utf8(path));
         }
     }
 }

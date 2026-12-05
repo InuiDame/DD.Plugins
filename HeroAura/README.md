@@ -197,3 +197,16 @@ build/windows/x64/releasedbg/hero_aura_test.exe "<游戏根目录>\_windows\win6
   `std::terminate` / `fastfail`；
 - 每个初始化阶段写日志，下次闪退可直接从日志末尾看出停在哪一步；
 - 若日志停在 `worker: start` 之后而没有任何 `installed:`，把日志末尾几行反馈即可定位。
+
+### 非 ASCII 路径的 Unicode 窄化（2026-12-05）
+
+玩家反馈日志出现 `worker C++ exception: No mapping for the Unicode character exists in
+the target multi-byte code page.`（Windows 错误码 1113），光环失效但不闪退。
+
+根因：`std::filesystem::path::string()` 走系统 ACP 代码页。玩家路径只要有一段含
+ACP 无法表示的字符（中文用户名、中文安装目录、日文 MOD 名），递归扫描 info 时
+`HasHeroesComponent` / `filename().string()` 就会抛 `filesystem_error`，整个规则扫描中断。
+
+修法：路径组件比较一律宽字符，职业 id 与日志路径统一转 UTF-8（`Utf8Path.h`），
+cfg 也改为按宽路径打开。`HeroLevelCap` 有同样的模式，一并修复。
+离线单测新增含中文/日文字符的临时路径扫描用例。

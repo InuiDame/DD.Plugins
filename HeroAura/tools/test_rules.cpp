@@ -1,10 +1,13 @@
 #include "Rules.h"
+#include "Utf8Path.h"
 
 #include <array>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <string>
 #include <vector>
 
 namespace {
@@ -99,6 +102,48 @@ int main(int argc, char** argv)
         Check(set.friendly.size() == 1 && set.hostile.size() == 2, "multi-line text merged");
     }
     Check(Lower("Crusader") == "crusader", "class id lowercased");
+
+    // 硬验证 UTF-8 输出：旧 path.string() 在中文 ACP(936) 下给的是 GBK 字节，
+    // 与下面预期的 UTF-8 序列不同；这条断言在任何代码页下都能抓到 ACP 窄化。
+    {
+        const std::string expected = "C:\\\xE6\xB8\xB8\xE6\x88\x8F\\heroes";  // C:\游戏\heroes
+        Check(DdPath::Utf8(std::filesystem::path(L"C:\\\u6E38\u620F\\heroes")) == expected,
+            "path narrow uses UTF-8, not system ACP");
+    }
+
+    // 回归：玩家安装路径含 ACP 无法表示的字符（中文/日文）时，
+    // 原先 path.string() 会抛 filesystem_error 并中断整个扫描。
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path root = fs::temp_directory_path() / L"dd_aura_路径_アイウ";
+        const fs::path classDir = root / "heroes" / L"勇士_アイウ";
+        fs::create_directories(classDir, ec);
+        Check(!ec, "create non-ASCII test path");
+        const fs::path info = classDir / L"勇士_アイウ.info.darkest";
+        {
+            std::ofstream out(info, std::ios::binary | std::ios::trunc);
+            out << "battle_modifier: .living_other_enemy_buffs ally_x\n";
+        }
+
+        AuraMap rules;
+        bool threw = false;
+        std::string err;
+        try {
+            LoadRules(root.wstring(), rules);
+        } catch (const std::exception& e) {
+            threw = true;
+            err = e.what();
+        }
+        const std::string survived = std::string("LoadRules survives non-ASCII path") +
+            (threw ? std::string(": ") + err : std::string());
+        Check(!threw, survived.c_str());
+        const std::string expectedId = DdPath::ToUtf8(L"勇士_アイウ");
+        const auto it = rules.find(expectedId);
+        Check(it != rules.end() && !it->second.friendly.empty(),
+            "non-ASCII class aura parsed");
+        fs::remove_all(root, ec);
+    }
 
     if (argc > 1) {
         std::ifstream in(argv[1], std::ios::binary);

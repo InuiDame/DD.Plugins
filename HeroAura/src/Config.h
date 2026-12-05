@@ -16,6 +16,7 @@ struct Data {
     TargetSide hostileTarget = TargetSide::Heroes;    // .living_hero_buff_instance_ids → 英雄（含自己）
 };
 
-bool Load(const std::string& path, Data& data);
+// 宽路径：cfg 位于玩家安装目录下，路径可能含非 ACP 字符。
+bool Load(const std::wstring& path, Data& data);
 
 }  // namespace HeroAura::Config
