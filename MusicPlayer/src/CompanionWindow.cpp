@@ -100,6 +100,7 @@ namespace MusicPlayer::CompanionWindow
 		std::atomic<bool>         g_stop{ false };
 		std::atomic<bool>         g_running{ false };
 		HWND                      g_window = nullptr;
+		HWND                      g_gameWindow = nullptr; // 面板的 owner：跟随游戏窗口的 Z 序
 		HWND                      g_list = nullptr;
 		HWND                      g_query = nullptr;
 		HWND                      g_sourceCombo = nullptr;
@@ -211,40 +212,58 @@ namespace MusicPlayer::CompanionWindow
 			return TRUE;
 		}
 
-		// 启动时把面板放到游戏客户区左上角（留 8px 内边距）；游戏窗口晚于插件出现时由定时器重试。
+		HWND FindGameWindow()
+		{
+			GameWindowPick pick;
+			::EnumWindows(&PickGameWindow, reinterpret_cast<LPARAM>(&pick));
+			return pick.handle;
+		}
+
+		// 启动时把面板放到游戏客户区左上角（留 8px 内边距）。
+		// 同时维护 owner 关系：面板是游戏窗口的 owned popup，Z 序永远在游戏之上，
+		// 但自身不带 WS_EX_TOPMOST，切到别的程序时随游戏一起沉下去。
 		bool AlignToGameWindow()
 		{
 			if (!g_window) {
 				return false;
 			}
-			GameWindowPick pick;
-			::EnumWindows(&PickGameWindow, reinterpret_cast<LPARAM>(&pick));
-			if (!pick.handle) {
+			const HWND game = FindGameWindow();
+			if (!game) {
 				return false;
 			}
-			RECT client{};
-			if (!::GetClientRect(pick.handle, &client)) {
-				return false;
+			// 游戏窗口晚于插件创建、或中途重建（改分辨率/全屏切换）时同步 owner。
+			if (game != g_gameWindow) {
+				g_gameWindow = game;
+				::SetWindowLongPtrW(g_window, GWLP_HWNDPARENT,
+					reinterpret_cast<LONG_PTR>(game));
 			}
-			POINT origin{ client.left, client.top };
-			if (!::ClientToScreen(pick.handle, &origin)) {
-				return false;
+			if (!g_gameAligned) {
+				RECT client{};
+				if (!::GetClientRect(game, &client)) {
+					return false;
+				}
+				POINT origin{ client.left, client.top };
+				if (!::ClientToScreen(game, &origin)) {
+					return false;
+				}
+				constexpr int margin = 8;
+				const int clientWidth = client.right - client.left;
+				const int clientHeight = client.bottom - client.top;
+				const int baseX = static_cast<int>(origin.x);
+				const int baseY = static_cast<int>(origin.y);
+				const int maxX = baseX + (std::max)(0, clientWidth - kWindowWidth - margin * 2);
+				const int maxY = baseY + (std::max)(0, clientHeight - kWindowHeight - margin * 2);
+				const int x = (std::min)(baseX + margin, maxX);
+				const int y = (std::min)(baseY + margin, maxY);
+				// 不动 Z 序：owner 关系已经保证面板在游戏窗口之上。
+				::SetWindowPos(g_window, nullptr, x, y, 0, 0,
+					SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+				g_gameAligned = true;
 			}
-			constexpr int margin = 8;
-			const int clientWidth = client.right - client.left;
-			const int clientHeight = client.bottom - client.top;
-			const int baseX = static_cast<int>(origin.x);
-			const int baseY = static_cast<int>(origin.y);
-			const int maxX = baseX + (std::max)(0, clientWidth - kWindowWidth - margin * 2);
-			const int maxY = baseY + (std::max)(0, clientHeight - kWindowHeight - margin * 2);
-			const int x = (std::min)(baseX + margin, maxX);
-			const int y = (std::min)(baseY + margin, maxY);
-			::SetWindowPos(g_window, HWND_NOTOPMOST, x, y, 0, 0,
-				SWP_NOSIZE | SWP_NOACTIVATE);
 			return true;
 		}
 
-		// 不再常驻置顶：隐藏时照常隐藏；显示时只抬到普通窗口顶层，不激活游戏。
+		// 不常驻置顶：显示时保留当前 Z 序（owner 保证在游戏上方），也不抢游戏焦点。
 		void TogglePanel()
 		{
 			if (!g_window) {
@@ -253,8 +272,8 @@ namespace MusicPlayer::CompanionWindow
 			if (::IsWindowVisible(g_window)) {
 				::ShowWindow(g_window, SW_HIDE);
 			} else {
-				::SetWindowPos(g_window, HWND_TOP, 0, 0, 0, 0,
-					SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+				::SetWindowPos(g_window, nullptr, 0, 0, 0, 0,
+					SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER);
 			}
 		}
 
@@ -1031,11 +1050,9 @@ namespace MusicPlayer::CompanionWindow
 			case WM_TIMER:
 				if (a_wparam == kTimerRefresh) {
 					Refresh();
-				} else if (a_wparam == kTimerAlign && !g_gameAligned) {
-					g_gameAligned = AlignToGameWindow();
-					if (g_gameAligned) {
-						::KillTimer(a_window, kTimerAlign);
-					}
+				} else if (a_wparam == kTimerAlign) {
+					// 持续跟踪 owner：游戏窗口重建时重新绑定；位置仍只对齐一次，不覆盖手动拖动。
+					AlignToGameWindow();
 				} else if (a_wparam == kTimerHotkeyPoll && !g_hotkeyRegistered) {
 					const bool hotkey = (::GetAsyncKeyState(VK_MENU) & 0x8000) &&
 						(::GetAsyncKeyState('M') & 0x8000);
@@ -1214,27 +1231,35 @@ namespace MusicPlayer::CompanionWindow
 					}
 				}
 
-				g_window = ::CreateWindowExW(
-					WS_EX_LAYERED | WS_EX_TOOLWINDOW,
-					kClassName, L"MusicPlayer · 游戏内控制台", WS_POPUP,
-					40, 40, kWindowWidth, kWindowHeight, nullptr, nullptr, instance, nullptr);
-				if (!g_window) {
-					WARN("create companion window failed: {}", ::GetLastError());
-					g_running.store(false);
-					return;
-				}
-				::SetLayeredWindowAttributes(g_window, 0, kWindowAlpha, LWA_ALPHA);
-				HRGN region = ::CreateRoundRectRgn(0, 0, kWindowWidth + 1, kWindowHeight + 1, 24, 24);
-				if (region) {
-					::SetWindowRgn(g_window, region, TRUE);
-				}
-				g_running.store(true);
-				INFO("companion panel window created (showOnStart={})", g_options.showOnStart);
-				// 启动即对齐游戏客户区；游戏主窗口较晚出现时由 kTimerAlign 重试。
-				g_gameAligned = AlignToGameWindow();
-				if (!g_gameAligned) {
-					::SetTimer(g_window, kTimerAlign, 250, nullptr);
-				}
+			// 游戏主窗口可能晚于插件线程出现：先等它出现，再以它作为 owner 创建面板。
+			// owned popup 会永远排在游戏窗口之前，但不会像 WS_EX_TOPMOST 那样全局置顶。
+			HWND owner = FindGameWindow();
+			for (int attempt = 0; !owner && attempt < 100 && !g_stop.load(); ++attempt) {
+				::Sleep(50);
+				owner = FindGameWindow();
+			}
+			g_gameWindow = owner;
+			g_window = ::CreateWindowExW(
+				WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+				kClassName, L"MusicPlayer · 游戏内控制台", WS_POPUP,
+				40, 40, kWindowWidth, kWindowHeight, owner, nullptr, instance, nullptr);
+			if (!g_window) {
+				WARN("create companion window failed: {}", ::GetLastError());
+				g_running.store(false);
+				return;
+			}
+			::SetLayeredWindowAttributes(g_window, 0, kWindowAlpha, LWA_ALPHA);
+			HRGN region = ::CreateRoundRectRgn(0, 0, kWindowWidth + 1, kWindowHeight + 1, 24, 24);
+			if (region) {
+				::SetWindowRgn(g_window, region, TRUE);
+			}
+			g_running.store(true);
+			INFO("companion panel window created (showOnStart={}, owned={})",
+				g_options.showOnStart, owner != nullptr);
+			// 启动即对齐游戏客户区；之后由 kTimerAlign 持续跟踪 owner 变化。
+			g_gameAligned = false;
+			AlignToGameWindow();
+			::SetTimer(g_window, kTimerAlign, 500, nullptr);
 				if (g_options.showOnStart) {
 					::ShowWindow(g_window, SW_SHOWNOACTIVATE);
 				}
