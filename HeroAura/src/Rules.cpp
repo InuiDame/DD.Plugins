@@ -117,12 +117,10 @@ void ScanHeroesRoot(const std::wstring& root, AuraMap& rules)
         ParseInfoText(text, parsed);
         const bool hasAura = !parsed.empty();
         const std::string id = Lower(classId);
-        // 空规则不覆盖已有光环。玩家装了大量 MOD 时，多数 MOD 都带一份无光环
-        // 参数的英雄 info；若让它们整份覆盖，前面积累的光环会被清空，最终
-        // withAura=0，插件一个 hook 都不装（实测日志：扫到 crusader 光环后
-        // 又被后扫的同名文件覆盖，导致光环完全失效）。带光环的文件才覆盖，
-        // 仍保持 MOD 优先级：后扫到的光环参数覆盖先扫到的。
-        if (!hasAura && rules.count(id) != 0) continue;
+        // 文件级 last-wins：与游戏一致，后加载的 mod 同名文件整个覆盖先加载的。
+        // 因此调用顺序必须是游戏真实的 mod 加载顺序（本体最先，mod 按 applied
+        // 列表顺序），旧代码按目录名字典序扫会把顺序搞反，导致光环被错误覆盖。
+        // 覆盖是整份替换：后加载文件没有光环参数，就等于该职业最终没有光环。
         const std::size_t friendlyCount = parsed.friendly.size();
         const std::size_t hostileCount = parsed.hostile.size();
         rules[id] = std::move(parsed);
@@ -196,7 +194,8 @@ void LoadRules(const std::wstring& gameRoot, AuraMap& rules)
 {
     const std::filesystem::path root(gameRoot);
 
-    // 优先级低 -> 高，与游戏的 mod 覆盖顺序一致。
+    // 启动期兜底：还没有存档 mod 列表，只能按目录名字典序扫。
+    // last-wins 下顺序会影响结果，所以进存档后会用 LoadRulesOrdered 重扫。
     ScanHeroesRoot((root / "heroes").wstring(), rules);
 
     std::filesystem::path workshop;
@@ -206,6 +205,23 @@ void LoadRules(const std::wstring& gameRoot, AuraMap& rules)
     if (!workshop.empty()) ScanHeroesRoot(workshop.wstring(), rules);
 
     ScanHeroesRoot((root / "mods").wstring(), rules);
+}
+
+void LoadRulesOrdered(const std::wstring& gameRoot,
+    const std::vector<std::wstring>& modDirs, AuraMap& rules)
+{
+    const std::filesystem::path root(gameRoot);
+    rules.clear();
+
+    // 本体最先（最底层）。原版 heroes 不含这两个光环参数，被后面的 mod 覆盖。
+    ScanHeroesRoot((root / "heroes").wstring(), rules);
+
+    // 严格按游戏 mod 加载顺序：applied_ugcs_1_0 索引小 = 上面 = 先加载，
+    // 索引大 = 下面 = 后加载。文件级 last-wins，下面的覆盖上面的。
+    // modDirs 里的每一项是单个 mod 目录，递归找其中的 heroes/*/*.info.darkest。
+    for (const auto& dir : modDirs) {
+        ScanHeroesRoot(dir, rules);
+    }
 }
 
 bool ReadClassId(const void* actor, char out[64])

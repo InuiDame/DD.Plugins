@@ -1,4 +1,5 @@
 #include "Hooks.h"
+#include "ModOrder.h"
 
 #include <array>
 #include <atomic>
@@ -68,6 +69,9 @@ std::uintptr_t g_base = 0;
 std::uintptr_t g_hostileRetRva = 0;
 std::uintptr_t g_friendlyRetRva = 0;
 AuraMap g_rules;
+std::wstring g_gameRoot;
+std::uint64_t g_rulesSig = 0;      // 上次扫描时的 applied 列表签名；0=未扫过
+bool g_rulesFromGame = false;       // 是否按存档 mod 顺序重扫过
 Config::Data g_cfg;
 std::atomic<bool> g_busy{ false };
 std::atomic<std::uint64_t> g_applications{ 0 };
@@ -190,9 +194,42 @@ void ApplyIds(const std::vector<std::uint32_t>& ids, void* ctx, void* source, bo
     }
 }
 
+// 读档后 applied_ugcs_1_0 才有内容。签名变化时按游戏真实 mod 加载顺序重扫规则：
+// 本体最先，mod 按列表顺序，文件级 last-wins（下面的覆盖上面的）。
+// 只在 detour 内、g_busy 持锁时调用，单线程；失败则保留启动期兜底规则。
+bool RefreshRulesFromGameRoot(std::uintptr_t base)
+{
+    const std::uint64_t sig = ModOrder::Signature(base);
+    if (sig == 0) return false;              // 存档外或读不到，保持现状
+    if (g_rulesFromGame && sig == g_rulesSig) return false;  // 列表没变
+
+    auto mods = ModOrder::Read(base);
+    if (!mods.ok || mods.dirs.empty()) return false;
+
+    AuraMap fresh;
+    try {
+        LoadRulesOrdered(g_gameRoot, mods.dirs, fresh);
+    } catch (...) {
+        WARN("ordered rules scan threw; keeping previous rules");
+        return false;
+    }
+    g_rules = std::move(fresh);
+    g_rulesSig = sig;
+    g_rulesFromGame = true;
+    std::size_t withAura = 0;
+    for (const auto& [id, aura] : g_rules) {
+        if (!aura.empty()) ++withAura;
+    }
+    INFO("rules refreshed by mod load order: {} mods, {} classes, {} with aura",
+        mods.dirs.size(), g_rules.size(), withAura);
+    return true;
+}
+
 void ApplyHeroAuras(void* ctx)
 {
-    if (g_rules.empty() || !g_original || !g_base) return;
+    if (!g_original || !g_base) return;
+    RefreshRulesFromGameRoot(g_base);
+    if (g_rules.empty()) return;
 
     void* raid = nullptr;
     if (!ReadRaid(raid)) return;
@@ -242,11 +279,13 @@ void ApplyDetour(void* ctx, void* target, void* ids)
 
 }  // namespace
 
-bool Install(const AuraMap& rules, const Config::Data& cfg, std::uintptr_t base)
+bool Install(const AuraMap& rules, const Config::Data& cfg, std::uintptr_t base,
+    const std::wstring& gameRoot)
 {
     g_rules = rules;
     g_cfg = cfg;
     g_base = base;
+    g_gameRoot = gameRoot;
 
     auto module = DKUtil::Hook::Module{ base };
     const auto [text, textSize] = module.section(DKUtil::Hook::Module::Section::textx);

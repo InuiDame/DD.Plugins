@@ -145,31 +145,42 @@ int main(int argc, char** argv)
         fs::remove_all(root, ec);
     }
 
-    // 回归：多 MOD 场景。LoadRules 顺序是本体 heroes -> workshop -> mods，
-    // mods 最后扫。本体带光环、某 MOD 同名文件无光环时，修复前空规则覆盖
-    // 掉光环，withAura=0 导致插件一个 hook 都不装（玩家实测日志）。
+    // 回归：游戏语义是「下面的覆盖上面的」= 后加载的 mod 同名文件整份覆盖。
+    // 按 mod 加载顺序传入时，后一个 mod 的定义必须生效；顺序反过来结果也要反过来。
     {
         namespace fs = std::filesystem;
         std::error_code ec;
-        const fs::path root = fs::temp_directory_path() / L"dd_aura_override_test";
-        const fs::path base = root / "heroes" / "crusader";
-        const fs::path mod = root / "mods" / "some_mod" / "heroes" / "crusader";
-        fs::create_directories(base, ec);
-        fs::create_directories(mod, ec);
+        const fs::path root = fs::temp_directory_path() / L"dd_aura_order_test";
+        // 两个 mod 各自 heroes/crusader/crusader.info.darkest，光环参数不同。
+        const fs::path d1 = root / "mods" / "aaa_first" / "heroes" / "crusader";
+        const fs::path d2 = root / "mods" / "zzz_second" / "heroes" / "crusader";
+        fs::create_directories(d1, ec);
+        fs::create_directories(d2, ec);
         {
-            std::ofstream out(base / "crusader.info.darkest", std::ios::binary | std::ios::trunc);
-            out << "battle_modifier: .living_other_enemy_buffs ally_keep\n";
+            std::ofstream out(d1 / "crusader.info.darkest", std::ios::binary | std::ios::trunc);
+            out << "battle_modifier: .living_other_enemy_buffs ally_first\n";
         }
         {
-            std::ofstream out(mod / "crusader.info.darkest", std::ios::binary | std::ios::trunc);
-            out << "stats: .hp 30\n";  // 无光环参数
+            std::ofstream out(d2 / "crusader.info.darkest", std::ios::binary | std::ios::trunc);
+            out << "battle_modifier: .living_other_enemy_buffs ally_second\n";
         }
 
+        const std::vector<std::wstring> order = { d1.wstring(), d2.wstring() };
         AuraMap rules;
-        LoadRules(root.wstring(), rules);
+        LoadRulesOrdered(root.wstring(), order, rules);
         const auto it = rules.find("crusader");
-        Check(it != rules.end() && !it->second.friendly.empty(),
-            "later empty info does not wipe earlier aura");
+        Check(it != rules.end() && it->second.friendly.size() == 1 &&
+              it->second.friendly[0] == HashId("ally_second"),
+            "later mod in load order overrides earlier");
+
+        // 反序：先 zzz 后 aaa，结果应变成 aaa 的。
+        const std::vector<std::wstring> reverse = { d2.wstring(), d1.wstring() };
+        AuraMap rules2;
+        LoadRulesOrdered(root.wstring(), reverse, rules2);
+        const auto it2 = rules2.find("crusader");
+        Check(it2 != rules2.end() && it2->second.friendly.size() == 1 &&
+              it2->second.friendly[0] == HashId("ally_first"),
+            "reversed order flips the winner");
         fs::remove_all(root, ec);
     }
 

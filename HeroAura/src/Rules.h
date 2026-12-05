@@ -37,8 +37,15 @@ LineResult ParseInfoLine(std::string_view line);
 // 把整份 info 文本里出现的光环参数合并进 set（多行按先后覆盖）。
 void ParseInfoText(const std::string& text, AuraSet& set);
 
-// 扫描游戏本体、创意工坊、本地 MOD 的 heroes 根；优先级低 -> 高，后者覆盖前者。
+// 兜底扫描：本体 -> workshop -> 本地 MOD，按目录名字典序、文件级 last-wins。
+// 启动期还没有存档 mod 列表，只能用这个；进存档后会用 LoadRulesOrdered 重扫。
 void LoadRules(const std::wstring& gameRoot, AuraMap& rules);
+
+// 按游戏真实 mod 加载顺序扫描：本体最先，然后 modDirs 按 applied 列表顺序
+// （索引小 = 上面 = 先加载，索引大 = 下面 = 后加载）。文件级 last-wins，
+// 下面的覆盖上面的。会先清空 rules。
+void LoadRulesOrdered(const std::wstring& gameRoot,
+    const std::vector<std::wstring>& modDirs, AuraMap& rules);
 
 // 从英雄对象读职业 id（Actor+0x1320 -> ActorClass+8 的内嵌 char[0x40]），失败返回 false。
 bool ReadClassId(const void* actor, char out[64]);

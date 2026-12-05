@@ -51,11 +51,10 @@ void RunWorker()
     for (const auto& [id, aura] : rules) {
         if (!aura.empty()) ++withAura;
     }
-    INFO("hero info scan: {} classes, {} with aura params", rules.size(), withAura);
-    if (withAura == 0) {
-        INFO("no .living_other_enemy_buffs / .living_hero_buff_instance_ids in hero info; game left untouched");
-        return;
-    }
+    INFO("hero info scan (startup fallback): {} classes, {} with aura params", rules.size(), withAura);
+    // 注意：启动期还没有存档的 mod 列表，字典序兜底扫描可能扫不到光环（或顺序不对）。
+    // 即使 withAura==0 也要装 hook：进存档后 detour 会按真实 mod 加载顺序重扫。
+    // 没有光环时 detour 里 g_rules.empty() 立即返回，开销可忽略。
 
     const auto base = reinterpret_cast<std::uintptr_t>(::GetModuleHandleW(nullptr));
     if (!base) {
@@ -67,7 +66,7 @@ void RunWorker()
     auto& trampoline = dku::Hook::Trampoline::AllocTrampoline(1 << 12);
     INFO("worker: trampoline capacity={} free={}", trampoline.capacity(), trampoline.free_size());
 
-    if (!HeroAura::Hooks::Install(rules, cfg, base)) {
+    if (!HeroAura::Hooks::Install(rules, cfg, base, root.wstring())) {
         WARN("worker: core hooks NOT installed; game left untouched");
         return;
     }

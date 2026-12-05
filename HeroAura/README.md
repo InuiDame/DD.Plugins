@@ -217,9 +217,24 @@ cfg 也改为按宽路径打开。`HeroLevelCap` 有同样的模式，一并修�
 `hero info scan: 282 classes, 0 with aura params`，随后 `game left untouched`——
 扫到了光环却一个 hook 都没装。
 
-根因：`LoadRules` 按「本体 heroes -> workshop -> mods」顺序扫描，`rules[id] = parsed`
-无条件覆盖。玩家装了大量 MOD，多数 MOD 都带一份无光环参数的同名英雄 info；
-后扫到的空规则把先扫到的光环清空，最终 `withAura=0`，插件直接 return。
+根因不是"空规则覆盖"，而是**扫描顺序错了**：旧代码按目录名字典序扫
+`本体 -> workshop -> mods`，与游戏的 mod 加载顺序无关。游戏真实语义是
+**下面的覆盖上面的**（applied 列表索引大 = 后加载 = 覆盖先加载，同 id 文件级
+last-wins）。字典序把顺序搞反，一个游戏里先加载的无光环文件盖掉了 mod 的光环。
+玩家还反馈日志里 `withAura=0` 后 `game left untouched`，是因为旧代码在这时直接 return、
+一个 hook 都不装，连读档后重扫的机会都没有。
 
-修法：空规则不再覆盖已有光环（带光环的文件仍按优先级正常覆盖）。单测模拟
-本体带光环、MOD 同名文件无光环的顺序，断言光环保留。
+修法（自包含，不依赖 DDCore.dll）：
+- `ModOrder.cpp` 用特征码从 exe 定位 `UserServices` / `AppliedUgcVector`
+  （基准 rva `118DFE8` / `2A6D8C0`），照加载器 P3 探针验证过的布局读出当前
+  存档的 `applied_ugcs_1_0`，解析成有序的 mod 目录列表；全程 SEH + 键名校验，
+  结构变了就读不到、不硬猜。
+- `LoadRulesOrdered` 按此顺序扫描：本体 heroes 最先（最底层），mod 按 applied
+  顺序，文件级 last-wins —— 下面的覆盖上面的。
+- 启动期还没有存档 mod 列表，仍用字典序兜底扫描；**即使兜底扫到 0 个光环也照装
+  hook**，进存档后 detour 检测到 applied 列表签名变化就用 `LoadRulesOrdered` 重扫。
+- 单测模拟两个 mod 的光环，正序/反序分别断言后加载者胜出。
+
+验证日志（新）：`ModOrder: N enabled mods`、`rules refreshed by mod load order:
+N mods, M classes, K with aura`。若看不到这两行，说明特征码没命中或读表失败，
+会保留启动期兜底规则并打 WARN。
