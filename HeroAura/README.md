@@ -181,5 +181,19 @@ build/windows/x64/releasedbg/hero_aura_test.exe "<游戏根目录>\_windows\win6
 | `hero tray intercepted` | 查表命中但被拦截换成英雄假类 |
 | `tray icon load: ... a=N b=N` | `CreateImage` 结果；a/b 非 0 表示图片加载成功 |
 | `Raid::Current reference mismatch` | 布局校验失败，未装 hook |
+| `build: hardened ...` | 加固版标识（跳板 4KB + 线程异常兜底 + 分步日志） |
+| `worker: start/game root/trampoline ...` | 初始化进行到哪一步，用于定位启动期闪退 |
+| `worker C++ exception: ...` / `worker SEH exception: 0x...` | 异常已被兜住，未逃出线程；日志会写明异常码 |
 
 找不到日志时先看 `DDModLoader.log` 里是否加载了 `hero_aura.dll`。
+
+### 启动期闪退的加固（2026-12-05）
+
+他人环境反馈启动即闪退，便于定位做了以下加固：
+
+- 跳板明确按 4KB 分配并记录capacity/free：DKUtil 分配不足会 `FATAL` → 弹框 +
+  `TerminateProcess`，这是无日志闪退的常见原因；
+- 工作线程加两层异常兜底（C++ `try/catch` + SEH `__except`），异常不再逃出线程触发
+  `std::terminate` / `fastfail`；
+- 每个初始化阶段写日志，下次闪退可直接从日志末尾看出停在哪一步；
+- 若日志停在 `worker: start` 之后而没有任何 `installed:`，把日志末尾几行反馈即可定位。

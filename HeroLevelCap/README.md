@@ -356,6 +356,18 @@ detour 写对象内存来封顶，而那正是上面说的堆破坏闪退。
 - 覆盖的是 `Roster::System::OnRaidFinish` 的 XP 路径；其他直接改写 XP 的途径（存档编辑器等）不受本插件限制。
 - 与同样 hook `5D8B70` 或改 `587764` 附近的插件冲突；当前 `knowledge/dd1/hooks.md` 清单中没有。
 
+### 启动期闪退的加固（2026-12-05）
+
+他人环境反馈启动即闪退，便于定位做了以下加固：
+
+- 跳板从 64B 提到 4KB：两个 detour 各约 25B，64B 余量太小；DKUtil 分配不足会
+  `FATAL` → 弹框 + `TerminateProcess`，这是无日志闪退的常见原因；
+- 工作线程加两层异常兜底（C++ `try/catch` + SEH `__except`），异常不再逃出线程触发
+  `std::terminate` / `fastfail`；
+- 每个初始化阶段写日志，下次闪退可直接从日志末尾看出停在哪一步；
+- 日志出现 `build: hardened ...` 表示跑的是加固版；若停在 `worker: installing hooks`
+  而没有任何 `installed:`，把日志末尾几行反馈即可定位。
+
 ## 7. 回退
 
 删除数据 MOD 里的 `level_cap:` 行并重启游戏即可恢复 6 级上限；不需要删 DLL。

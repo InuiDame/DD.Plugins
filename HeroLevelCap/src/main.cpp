@@ -45,16 +45,53 @@ void OnAttach(HMODULE self)
     // trampoline 分配也移到工作线程：DllMain 里持有 loader lock 时做 VirtualAlloc +
     // 代码补丁 + 递归文件扫描，MOD 多时会长时间霸占 loader lock，与游戏启动期的
     // 资源加载线程（加载 DLL）冲突，表现为"装了很多 MOD + 装本 DLL"才崩。
-    dku::Hook::Trampoline::AllocTrampoline(1 << 6);
-    HeroLevelCap::Hooks::Install(caps);
+    // 两个 detour 各需约 25B，64B 余量太小；DKUtil 分配不足会 FATAL + TerminateProcess，
+    // 表现为启动闪退。统一放大到 4KB。
+    auto& trampoline = dku::Hook::Trampoline::AllocTrampoline(1 << 12);
+    INFO("worker: trampoline capacity={} free={}", trampoline.capacity(), trampoline.free_size());
+
+    INFO("worker: installing hooks");
+    if (!HeroLevelCap::Hooks::Install(caps)) {
+        WARN("worker: hooks NOT installed; game left untouched");
+        return;
+    }
+    INFO("worker: hooks installed");
 }
 
 // 工作线程：DllMain 返回后才真正开始跑，此时 loader lock 已释放。
 // 只短暂让出，尽早装上补丁（等级是实时算的，晚装不影响最终显示；但越早越稳妥）。
-DWORD WINAPI InitWorker(LPVOID a_param)
+DWORD WINAPI InitWorkerImpl(LPVOID a_param)
 {
     ::Sleep(50);
     OnAttach(static_cast<HMODULE>(a_param));
+    return 0;
+}
+
+// C++ 异常 / 硬件异常都不许逃出线程入口：逃出去就是 std::terminate + fastfail，
+// 在 WER 里只留下 Darkest.exe 的 0xC0000409，看不出是哪一步炸的。
+// MSVC 不允许同一函数里混用 C++ try/catch 和 SEH __try，分两层。
+DWORD WINAPI InitWorkerCppGuard(LPVOID a_param)
+{
+    try {
+        return InitWorkerImpl(a_param);
+    } catch (const std::exception& e) {
+        WARN("worker C++ exception: {}", e.what());
+    } catch (...) {
+        WARN("worker unknown C++ exception");
+    }
+    return 0;
+}
+
+DWORD WINAPI InitWorker(LPVOID a_param)
+{
+    DWORD sehCode = 0;
+    __try {
+        InitWorkerCppGuard(a_param);
+    } __except (sehCode = ::GetExceptionCode(), EXCEPTION_EXECUTE_HANDLER) {
+    }
+    if (sehCode) {
+        WARN("worker SEH exception: 0x{:08X}; hooks may be partially installed", sehCode);
+    }
     return 0;
 }
 
@@ -68,6 +105,7 @@ BOOL APIENTRY DllMain(HMODULE a_hModule, DWORD a_reason, LPVOID)
         // 另：绝不能在这里等调试器——releasedbg 没定义 NDEBUG 时会卡死 LoadLibraryW。
         dku::Logger::Init(Plugin::NAME, std::to_string(Plugin::Version));
         INFO("game type: {}", dku::Hook::GetProcessName(::GetCurrentProcessId()));
+        INFO("build: hardened (trampoline 4KB, thread exception guard, step logs)");
 
         ::DisableThreadLibraryCalls(a_hModule);
         ::CreateThread(nullptr, 0, InitWorker, a_hModule, 0, nullptr);
