@@ -37,3 +37,7 @@ MusicPlayer/bridge/settings.json
 MusicPlayer/bridge/favorites.json
 MusicPlayer/bridge/cache/
 MusicPlayer/bridge/__pycache__/
+
+# 随 mod 分发的嵌入式 Python 运行时：工坊包需要，必须入库
+!MusicPlayer/bridge/runtime/
+!MusicPlayer/bridge/runtime/**

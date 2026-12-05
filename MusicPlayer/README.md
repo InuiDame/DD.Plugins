@@ -40,7 +40,7 @@ xmake build -P D:/workplace/DD.Plugins musicplayer_test
 
 ```bash
 D:/workplace/DD.Plugins/build/windows/x64/releasedbg/musicplayer_test.exe   # 49 项 ALL PASS（DLL 侧）
-python D:/workplace/DD.Plugins/MusicPlayer/bridge/test_bridge.py             # 45 项 ALL PASS
+python D:/workplace/DD.Plugins/MusicPlayer/bridge/test_bridge.py             # 61 项 ALL PASS
 python D:/workplace/DD.Plugins/MusicPlayer/bridge/test_cookie_helper.py      # 9 项 ALL PASS
 python D:/workplace/DD.Plugins/MusicPlayer/bridge/test_spotify_auth.py       # 11 项 ALL PASS
 ```
@@ -66,7 +66,7 @@ Spotify 助手覆盖 PKCE、授权 URL、state 校验、token 保存与刷新。
 | `bridge_ui_port` | `17322` | 原生控制台 / 浏览器页面读取的 HTTP 端口 |
 | `auto_start_bridge` | `1` | DLL 加载时静默启动随插件部署的桥接；已有桥接则复用 |
 | `show_panel_on_start` | `1` | 启动时显示原生控制台；改 0 后用热键呼出 |
-| `bridge_python` | 空 | Python 解释器绝对路径；留空自动找 `pythonw.exe` / `python.exe` |
+| `bridge_python` | 空 | Python 解释器绝对路径；留空优先用随包 `bridge/runtime/pythonw.exe`，找不到才退回系统 Python |
 | `volume` | `0.5` | 本插件播放音量，默认 50%；音量条调整后自动写回 |
 | `lyric_subtitle` | `1` | 歌词走游戏原生风格字幕层；0 = 只在控制台显示 |
 | `lyric_subtitle_position` | `top` | 字幕位置：`top` 屏幕上 / `bottom` 屏幕下 |
@@ -108,16 +108,21 @@ Spotify 助手覆盖 PKCE、授权 URL、state 校验、token 保存与刷新。
 浏览器页面 `http://127.0.0.1:17322/` 仍可用，作为兼容/备用入口；不需要手动启动桥接。
 桥接由 DLL 自动从 `<游戏根目录>\mods\MusicPlayer\bridge\bridge.py` 静默启动，
 已有服务则直接复用；游戏退出或空闲 90 秒后自动结束。
+**玩家无需安装 Python**：mod 内自带 `bridge\runtime\`（Python 3.13 嵌入式运行时，约 21 MB），
+DLL 优先用它启动桥接；只有 `bridge_python` 显式指定或 runtime 缺失时才退回系统 Python。
+运行时已包含 `_ssl.pyd` 与 OpenSSL 库，可直接访问 HTTPS 平台接口。
 
 **自动获取 cookie**：在控制台点「登录网易云」或「登录 QQ」后，会用**独立的浏览器用户配置**
-（`<mods>\MusicPlayer\bridge\browser-profile\`）打开平台登录页。用户正常登录一次，
-桥接通过本机 DevTools 协议读取该独立配置里的 cookie，过滤域名后写入 `bridge/settings.json` 并自动启用平台。
+（`%APPDATA%\DDMusicPlayer\browser-profile\`）打开平台登录页。用户正常登录一次，
+桥接通过本机 DevTools 协议读取该独立配置里的 cookie，过滤域名后写入 `%APPDATA%\DDMusicPlayer\settings.json` 并自动启用平台。
 不读取、不解密用户现有浏览器的 cookie 数据库；cookie 只留在本机，不上传。
 登录成功后可立即搜索/播放；过期后重新点一次按钮即可。
 
-把本地音乐目录填进 `bridge/settings.json` 的 `library_path`，或复制 `settings.example.json`。
-文件名形如 `艺人 - 曲名.mp3` 会自动拆成艺人与标题；收藏存在 `bridge/favorites.json`（完整曲目信息，离线/在线通用）。
-在线播放的音频缓存在 `bridge/cache/`，插件拿到的始终是本地路径。
+玩家数据（settings.json / favorites.json / cache / browser-profile）统一放在 `%APPDATA%\DDMusicPlayer\`，
+不随创意工坊更新被清掉，也不要求游戏安装目录可写；旧版放在 mod 目录的数据会在首次启动时自动迁移一次。
+把本地音乐目录填进 `%APPDATA%\DDMusicPlayer\settings.json` 的 `library_path`，或复制随包的 `settings.example.json`。
+文件名形如 `艺人 - 曲名.mp3` 会自动拆成艺人与标题；收藏存在 `%APPDATA%\DDMusicPlayer\favorites.json`（完整曲目信息，离线/在线通用）。
+在线播放的音频缓存在 `%APPDATA%\DDMusicPlayer\cache\`，插件拿到的始终是本地路径。
 
 ### 五个音源说明
 
@@ -161,7 +166,7 @@ iTunes Search API 的 30 秒预览则无需任何凭据；所以当前 Apple 只
 | `enabled=0 ...; no patch, no playback, no bridge` | 安全空转，符合预期 |
 | `bridge started: pid=... script=...` | 已自动拉起随插件部署的桥接 |
 | `bridge already listening ...; reuse it` | 已有桥接，直接复用 |
-| `bridge script not found` / `python interpreter not found` | 自动启动失败，检查 `mods/MusicPlayer/bridge/` 与 `bridge_python` |
+| `bridge script not found` / `python interpreter not found` | 自动启动失败，检查 `mods/MusicPlayer/bridge/`（含 `runtime/`）与 `bridge_python` |
 | `IAT hook installed at base+RVA ...` | IAT 替换完成 |
 | `IAT slot mismatch ...; NOT patching` | exe 版本/插件冲突，未写任何字节 |
 | `FMOD Studio music bus resolved: bus:/...` | 总线路径命中（记下它） |
@@ -173,11 +178,12 @@ iTunes Search API 的 30 秒预览则无需任何凭据；所以当前 Apple 只
 
 ## 七、部署与回退
 
-**当前状态：已部署到真实安装**（2026-12-05 20:40 更新），Dev 目录不参与。
+**当前状态：已部署到真实安装**（2026-12-05 22:56 更新），Dev 目录不参与。
 
 - DLL：`D:\Program Files (x86)\Steam\steamapps\common\DarkestDungeon\mods\MusicPlayer\MusicPlayer.dll`
 - 桥接：`...\mods\MusicPlayer\bridge\`（`bridge.py` / `providers.py` / `cookie_helper.py` /
-  `spotify_auth.py` / `spotify-player.js` / `settings.json`）
+  `spotify_auth.py` / `spotify-player.js` / `settings.example.json` / `runtime\`）
+- 玩家数据：`%APPDATA%\DDMusicPlayer\`（settings.json / favorites.json / cache / browser-profile；不在游戏目录内）
 - 加载器：`DDModLoader\cfg\DDModLoader.cfg` 追加了 `1|<上述绝对路径>`
   （原文件已备份为同目录 `DDModLoader.cfg.musicplayer-bak-<时间戳>`）
 - 插件配置：`DDModLoader\cfg\MusicPlayer.cfg`，`enabled=1` + 自动启动/原生面板已开启

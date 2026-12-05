@@ -22,7 +22,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
 import socketserver
+import sys
 import threading
 import time
 import urllib.parse
@@ -31,6 +34,11 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+
+# 嵌入式 Python 的 ._pth 不会把脚本目录加入 sys.path，这里显式补上。
+_SCRIPT_DIR_FOR_IMPORT = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR_FOR_IMPORT not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR_FOR_IMPORT)
 
 from cookie_helper import LoginManager
 from spotify_auth import DEFAULT_REDIRECT, SpotifyAuth
@@ -48,10 +56,40 @@ UI_PORT = 17322
 IDLE_EXIT_SEC = 90  # 游戏退出 / 没有插件连接且无人操作后自动结束，像普通 mod 一样随游戏生灭
 AUDIO_EXT = {".mp3", ".flac", ".wav", ".m4a", ".ogg", ".aac"}
 HERE = Path(__file__).resolve().parent
-SETTINGS_PATH = HERE / "settings.json"
-FAVORITES_PATH = HERE / "favorites.json"
-CACHE_PATH = HERE / "cache"
-LOGIN = LoginManager(SETTINGS_PATH, HERE / "browser-profile")
+# 玩家数据放在 %APPDATA%，不随工坊更新被清掉，也不要求游戏安装目录可写。
+_appdata = os.environ.get("APPDATA")
+DATA_DIR = (Path(_appdata) / "DDMusicPlayer") if _appdata else (Path.home() / ".ddmusicplayer")
+try:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+except OSError:
+    DATA_DIR = HERE  # 极端情况兜底：功能可用，但工坊更新可能清掉数据
+
+SETTINGS_PATH = DATA_DIR / "settings.json"
+FAVORITES_PATH = DATA_DIR / "favorites.json"
+CACHE_PATH = DATA_DIR / "cache"
+
+
+def _migrate_legacy_data() -> None:
+    """一次性把旧版放在 mod/bridge/ 下的数据搬到 %APPDATA%，不覆盖新位置已有数据。"""
+    if DATA_DIR == HERE:
+        return
+    try:
+        for name in ("settings.json", "favorites.json"):
+            old = HERE / name
+            new = DATA_DIR / name
+            if old.is_file() and not new.exists():
+                shutil.copy2(old, new)
+        for name in ("cache", "browser-profile"):
+            old = HERE / name
+            new = DATA_DIR / name
+            if old.is_dir() and not new.exists():
+                shutil.copytree(old, new)
+    except OSError as exc:
+        print(f"[bridge] legacy data migration skipped: {exc}", flush=True)
+
+
+_migrate_legacy_data()
+LOGIN = LoginManager(SETTINGS_PATH, DATA_DIR / "browser-profile")
 STARTED_AT = time.monotonic()
 LAST_ACTIVITY = STARTED_AT
 

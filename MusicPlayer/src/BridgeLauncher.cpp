@@ -115,6 +115,16 @@ namespace MusicPlayer::BridgeLauncher
 			::WSACleanup();
 			return open;
 		}
+
+		// 随 mod 分发的 Python 运行时优先，玩家机器不需要安装 Python。
+		std::wstring ResolveBundledPython(const std::filesystem::path& a_script)
+		{
+			const auto bundled = a_script.parent_path() / "runtime" / "pythonw.exe";
+			std::error_code ec;
+			return std::filesystem::is_regular_file(bundled, ec) && !ec
+				? bundled.wstring()
+				: std::wstring{};
+		}
 	}
 
 	std::filesystem::path ScriptPathFromModule(const std::filesystem::path& a_module)
@@ -143,7 +153,11 @@ namespace MusicPlayer::BridgeLauncher
 			WARN("bridge script not found: {}", script.string());
 			return false;
 		}
-		const auto python = ResolvePython(a_options.python);
+		auto python = ResolveBundledPython(script);
+		if (python.empty()) {
+			python = ResolvePython(a_options.python);
+			INFO("bundled python runtime not found; fallback to configured/system python");
+		}
 		if (python.empty()) {
 			WARN("python interpreter not found; set bridge_python in cfg");
 			return false;
