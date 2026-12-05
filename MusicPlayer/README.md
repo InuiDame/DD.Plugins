@@ -57,7 +57,7 @@ Spotify 助手覆盖 PKCE、授权 URL、state 校验、token 保存与刷新。
 
 | 键 | 默认 | 作用 |
 | --- | --- | --- |
-| `enabled` | `0` | 总开关；为 0 时完全空转，不 hook、不播、不连桥 |
+| `enabled` | `1` | 总开关，随游戏默认启动；改 0 时完全空转，不 hook、不播、不连桥 |
 | `mute_game_music` | `1` | 播放期间静音游戏音乐总线 |
 | `restore_on_stop` | `1` | 预留：停止后恢复（当前 SetMute(false) 路径已实现） |
 | `hotkeys` | `1` | 游戏内热键 |

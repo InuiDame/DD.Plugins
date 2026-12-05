@@ -152,8 +152,8 @@ namespace MusicPlayer
 		return R"(# MusicPlayer 配置
 # 改完需要重启游戏。任何一项改错都会回落到代码默认值并写警告。
 
-# 0 = 插件完全空转（默认）；1 = 启用
-enabled=0
+# 1 = 随游戏启动（默认）；0 = 插件完全空转
+enabled=1
 
 # 本插件播放时静音游戏自身的音乐总线；音效（sfx）不受影响
 mute_game_music=1

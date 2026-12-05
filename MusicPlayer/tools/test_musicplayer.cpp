@@ -86,7 +86,7 @@ int main()
 
 	// ---- Config ----
 	const auto defaults = DefaultConfig();
-	Check(!defaults.enabled, "default enabled=0");
+	Check(defaults.enabled, "default enabled=1");
 	Check(defaults.muteGameMusic && defaults.restoreOnStop && defaults.hotkeys, "default safety flags");
 	Check(defaults.bridgePort == 17321, "default bridge port");
 	Check(defaults.autoStartBridge && defaults.showPanelOnStart, "default mod-like autostart");
@@ -128,7 +128,7 @@ bridge_python=C:/Python/pythonw.exe
 	std::filesystem::remove(temp, ec);
 	Config loaded{};
 	Check(LoadConfig(temp, loaded), "LoadConfig creates template");
-	Check(!loaded.enabled, "generated cfg keeps default off");
+	Check(loaded.enabled, "generated cfg keeps default on");
 	{
 		std::ofstream file{ temp, std::ios::binary | std::ios::trunc };
 		file << "enabled=1\n";

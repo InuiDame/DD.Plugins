@@ -12,7 +12,7 @@ namespace MusicPlayer
 	// 纯配置逻辑：不依赖 DKUtil / Windows，便于离线单测。
 	struct Config
 	{
-		bool         enabled        = false;  // 新功能默认关闭，验收后再改
+		bool         enabled        = true;   // 随游戏默认启动；玩家可在 cfg 里改 0 空转
 		bool         muteGameMusic  = true;
 		bool         restoreOnStop  = true;
 		bool         hotkeys        = true;
