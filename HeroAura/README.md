@@ -210,3 +210,16 @@ ACP 无法表示的字符（中文用户名、中文安装目录、日文 MOD �
 修法：路径组件比较一律宽字符，职业 id 与日志路径统一转 UTF-8（`Utf8Path.h`），
 cfg 也改为按宽路径打开。`HeroLevelCap` 有同样的模式，一并修复。
 离线单测新增含中文/日文字符的临时路径扫描用例。
+
+### 多 MOD 覆盖导致光环失效（2026-12-06）
+
+玩家日志出现 `hero aura from info: class=crusader friendly=1 hostile=1` 但紧接着
+`hero info scan: 282 classes, 0 with aura params`，随后 `game left untouched`——
+扫到了光环却一个 hook 都没装。
+
+根因：`LoadRules` 按「本体 heroes -> workshop -> mods」顺序扫描，`rules[id] = parsed`
+无条件覆盖。玩家装了大量 MOD，多数 MOD 都带一份无光环参数的同名英雄 info；
+后扫到的空规则把先扫到的光环清空，最终 `withAura=0`，插件直接 return。
+
+修法：空规则不再覆盖已有光环（带光环的文件仍按优先级正常覆盖）。单测模拟
+本体带光环、MOD 同名文件无光环的顺序，断言光环保留。

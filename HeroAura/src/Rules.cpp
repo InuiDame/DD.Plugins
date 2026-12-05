@@ -115,9 +115,14 @@ void ScanHeroesRoot(const std::wstring& root, AuraMap& rules)
         if (!ReadTextFile(path.wstring(), text)) continue;
         AuraSet parsed;
         ParseInfoText(text, parsed);
-        // 高优先级文件整份覆盖低优先级文件：即便它没有光环参数也要覆盖掉。
         const bool hasAura = !parsed.empty();
         const std::string id = Lower(classId);
+        // 空规则不覆盖已有光环。玩家装了大量 MOD 时，多数 MOD 都带一份无光环
+        // 参数的英雄 info；若让它们整份覆盖，前面积累的光环会被清空，最终
+        // withAura=0，插件一个 hook 都不装（实测日志：扫到 crusader 光环后
+        // 又被后扫的同名文件覆盖，导致光环完全失效）。带光环的文件才覆盖，
+        // 仍保持 MOD 优先级：后扫到的光环参数覆盖先扫到的。
+        if (!hasAura && rules.count(id) != 0) continue;
         const std::size_t friendlyCount = parsed.friendly.size();
         const std::size_t hostileCount = parsed.hostile.size();
         rules[id] = std::move(parsed);

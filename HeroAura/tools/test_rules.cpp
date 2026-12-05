@@ -145,6 +145,34 @@ int main(int argc, char** argv)
         fs::remove_all(root, ec);
     }
 
+    // 回归：多 MOD 场景。LoadRules 顺序是本体 heroes -> workshop -> mods，
+    // mods 最后扫。本体带光环、某 MOD 同名文件无光环时，修复前空规则覆盖
+    // 掉光环，withAura=0 导致插件一个 hook 都不装（玩家实测日志）。
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path root = fs::temp_directory_path() / L"dd_aura_override_test";
+        const fs::path base = root / "heroes" / "crusader";
+        const fs::path mod = root / "mods" / "some_mod" / "heroes" / "crusader";
+        fs::create_directories(base, ec);
+        fs::create_directories(mod, ec);
+        {
+            std::ofstream out(base / "crusader.info.darkest", std::ios::binary | std::ios::trunc);
+            out << "battle_modifier: .living_other_enemy_buffs ally_keep\n";
+        }
+        {
+            std::ofstream out(mod / "crusader.info.darkest", std::ios::binary | std::ios::trunc);
+            out << "stats: .hp 30\n";  // 无光环参数
+        }
+
+        AuraMap rules;
+        LoadRules(root.wstring(), rules);
+        const auto it = rules.find("crusader");
+        Check(it != rules.end() && !it->second.friendly.empty(),
+            "later empty info does not wipe earlier aura");
+        fs::remove_all(root, ec);
+    }
+
     if (argc > 1) {
         std::ifstream in(argv[1], std::ios::binary);
         if (in) {
