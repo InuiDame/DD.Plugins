@@ -645,51 +645,81 @@ class MusicApp:
         provider = self.providers.get(track.get("source", ""))
         return bool(provider and not provider.vip_status().get("is_vip"))
 
-    def play_track(self, track: Track, explicit: bool = False) -> None:
-        # 会员曲目策略：非会员自动切歌跳过；用户主动双击则明确提示无会员。
-        if self._is_vip_locked(track):
-            source = track.get("source", "")
-            status = self.providers[source].vip_status() if source in self.providers else {}
-            if explicit:
-                self.set_hint(f"「{track.get('title', '')}」需要会员，当前账号非会员"
-                              f"（{status.get('label', '')}），无法播放", ERROR_HINT_TTL_SEC)
+    def play_track(self, track: Track, explicit: bool = False,
+                   _skip: set[str] | None = None) -> None:
+        # 会员曲目 / 下载失败都不停播：记下失败曲目后顺延到下一首可播曲目。
+        # 顺延用迭代而非递归：QQ 收藏可达数千首，递归会撞 Python 深度上限。
+        # skip 保证每首最多尝试一次，不会死循环；explicit 保留兼容。
+        skip = _skip if _skip is not None else set()
+        while True:
+            if self._is_vip_locked(track):
+                source = track.get("source", "")
+                status = self.providers[source].vip_status() if source in self.providers else {}
+                self.set_hint(f"「{track.get('title', '')}」需要会员"
+                              f"（{status.get('label', '')}），已跳过并继续播放", ERROR_HINT_TTL_SEC)
                 log(self.current_hint())
                 self.push_status()
-            return
-        # Spotify 有 Premium token + SDK 设备时走官方浏览器播放器，音流不落地；
-        # 游戏侧只负责静音 BGM，path 留空表示不调用本地 FMOD。
-        if track.get("source") == "spotify" and self.spotify_device and SPOTIFY.access_token():
-            uri = f"spotify:track:{track.get('id', '')}"
-            self.spotify_control = {"action": "play", "uri": uri}
-            self.spotify_external = True
-            with self._state_lock:
-                self.current = track
-                self.playing = True
-            self.pos_ms = 0
-            self.start_clock(0)
-            self.load_lyrics(track, background=True)
-            self.push_status()
-            return
+            else:
+                # Spotify 有 Premium token + SDK 设备时走官方浏览器播放器，音流不落地；
+                # 游戏侧只负责静音 BGM，path 留空表示不调用本地 FMOD。
+                if track.get("source") == "spotify" and self.spotify_device and SPOTIFY.access_token():
+                    uri = f"spotify:track:{track.get('id', '')}"
+                    self.spotify_control = {"action": "play", "uri": uri}
+                    self.spotify_external = True
+                    with self._state_lock:
+                        self.current = track
+                        self.playing = True
+                    self.pos_ms = 0
+                    self.start_clock(0)
+                    self.load_lyrics(track, background=True)
+                    self.push_status()
+                    return
 
-        if self.spotify_external:
-            self.spotify_control = {"action": "stop"}
-            self.spotify_external = False
-        provider = self.providers.get(track.get("source", "local"))
-        path = provider.resolve(track) if provider else ""
-        if not path:
-            self.set_hint(provider.hint() if provider else "未知音源", ERROR_HINT_TTL_SEC)
-            log(self.current_hint())
-            self.push_status()
-            return
-        track["path"] = path
-        with self._state_lock:
-            self.current = track
-            self.playing = True
-        self.pos_ms = 0
-        self.start_clock(0)
-        self.load_lyrics(track, background=True)
-        self.push_status()
-        self._prefetch_next()
+                if self.spotify_external:
+                    self.spotify_control = {"action": "stop"}
+                    self.spotify_external = False
+                provider = self.providers.get(track.get("source", "local"))
+                path = provider.resolve(track) if provider else ""
+                if path:
+                    track["path"] = path
+                    with self._state_lock:
+                        self.current = track
+                        self.playing = True
+                    self.pos_ms = 0
+                    self.start_clock(0)
+                    self.load_lyrics(track, background=True)
+                    self.push_status()
+                    self._prefetch_next()
+                    return
+                reason = provider.hint() if provider else "未知音源"
+                self.set_hint(f"「{track.get('title', '')}」播放失败：{reason}，已跳过并继续播放",
+                              ERROR_HINT_TTL_SEC)
+                log(self.current_hint())
+                self.push_status()
+
+            candidate = self._next_playable(track, skip)
+            if candidate is None:
+                self.set_hint("播放列表中没有可播放的曲目", ERROR_HINT_TTL_SEC)
+                self.push_status()
+                return
+            track = candidate
+
+    def _next_playable(self, failed: Track, skip: set[str]) -> Track | None:
+        """从失败曲目往后找下一首可播曲目；顺序模式失败也回绕，避免末尾停播。"""
+        skip.add(str(failed.get("id", "")))
+        self._shuffle_next_id = ""  # 随机预选可能正好指向刚失败的曲目，顺延后重新选
+        tracks = getattr(self, "tracks", []) or []
+        failed_id = str(failed.get("id", ""))
+        index = next((i for i, t in enumerate(tracks)
+                      if str(t.get("id", "")) == failed_id), -1)
+        if index < 0:
+            return None
+        for offset in range(1, len(tracks) + 1):
+            candidate = tracks[(index + offset) % len(tracks)]
+            if str(candidate.get("id", "")) in skip or self._is_vip_locked(candidate):
+                continue
+            return candidate
+        return None
 
     def _prefetch_next(self) -> None:
         """播放后后台预取下一首音频：慢网络下点歌也能命中缓存、立即切歌。"""

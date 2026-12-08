@@ -328,9 +328,10 @@ def main() -> None:
     app4._state_lock = _threading.Lock()
     check(app4._is_vip_locked(app4.tracks[1]) and not app4._is_vip_locked(app4.tracks[0]),
           "member track locked when account non-member")
-    # 双击会员曲目 → 提示，不播放
+    # 双击会员曲目 → 提示并顺延到下一首可播曲目，不再停播
     app4.play_track(app4.tracks[1], explicit=True)
-    check("会员" in app4.last_hint and app4.current is None, "explicit vip double-click gives no-member hint")
+    check("会员" in app4.last_hint and app4.current is not None
+          and app4.current["id"] == "F2", "vip double-click skips forward and keeps playing")
     # 自动切歌：从 F1 下一首应跳过 V1 到 F2
     app4.current = app4.tracks[0]
     app4.play_track = lambda t, explicit=False: setattr(app4, "_last_played", t["id"])
@@ -579,6 +580,103 @@ def main() -> None:
     check(played == ["S3"], "shuffle next uses prefetched choice")
 
     check(B.ERROR_HINT_TTL_SEC <= 8.0, "play error TTL shortened and confined to panel")
+
+    # ---- 不可播曲目自动顺延：HTTP 失败 / 会员锁定都不停播 ----
+    import threading as _threading
+
+    class _SkipProvider:
+        def __init__(self, fail_ids=(), vip=False):
+            self.fail_ids = set(fail_ids)
+            self.vip = vip
+            self.played: list[str] = []
+
+        def vip_status(self):
+            return {"label": "测试账号", "is_vip": self.vip, "known": True}
+
+        def resolve(self, track):
+            if track["id"] in self.fail_ids:
+                return ""
+            self.played.append(track["id"])
+            return r"C:\cache\fake.mp3"
+
+        def hint(self):
+            return "HTTP 错误（测试）"
+
+        def lyrics_both(self, track):
+            return "", ""
+
+    def _skip_app(provider, ids, vip_ids=()):
+        a = object.__new__(B.MusicApp)
+        a.providers = {"qq": provider}
+        a.tracks = [B.Track(id=i, title=i, artist="A", source="qq",
+                            vip=i in set(vip_ids)) for i in ids]
+        a.current = None
+        a.playing = False
+        a.volume = 0.5
+        a.ui_settings = {}
+        a.play_mode = "sequence"
+        a._conn_lock = _threading.Lock()
+        a._conn = None
+        a._state_lock = _threading.Lock()
+        a.last_hint = ""
+        a.hint_until = 0.0
+        a.error_until = 0.0
+        a.spotify_device = ""
+        a.spotify_external = False
+        a.spotify_control = {}
+        a.favorites = set()
+        a.favorite_tracks = {}
+        a.account_favorite_ids = set()
+        a.settings = {"ui": {}}
+        a.load_lyrics = lambda t, background=False: None
+        a._prefetch_next = lambda: None
+        return a
+
+    # HTTP 失败：B、C 都失败，应顺延到 D 并继续播放
+    sp = _SkipProvider({"B", "C"})
+    sa2 = _skip_app(sp, ("A", "B", "C", "D"))
+    sa2.play_track(sa2.tracks[1])
+    check(sa2.current is not None and sa2.current["id"] == "D" and sa2.playing,
+          "HTTP failures skip forward and keep playing")
+    check("播放失败" in sa2.last_hint, "failure hint still shown after auto-skip")
+
+    # 会员锁定：双击 V 应跳过并播放下一首
+    sp2 = _SkipProvider()
+    sa3 = _skip_app(sp2, ("F", "V", "G"), vip_ids={"V"})
+    sa3.play_track(sa3.tracks[1], explicit=True)
+    check(sa3.current is not None and sa3.current["id"] == "G" and "会员" in sa3.last_hint,
+          "VIP track auto-skips to next playable track")
+
+    # 全部失败：不死循环，给出明确提示
+    sp3 = _SkipProvider({"A", "B"})
+    sa4 = _skip_app(sp3, ("A", "B"))
+    sa4.play_track(sa4.tracks[0])
+    check(sa4.current is None and "没有可播放" in sa4.last_hint,
+          "all-failed playlist stops with hint and no infinite loop")
+
+    # 超过 Python 递归上限的大列表：顺延必须迭代，不能栈溢出
+    big_ids = [f"X{i}" for i in range(1100)]
+    ba = _skip_app(_SkipProvider(set(big_ids)), big_ids)
+    original_log = B.log
+    B.log = lambda msg: None
+    try:
+        ba.play_track(ba.tracks[0])
+    finally:
+        B.log = original_log
+    check(ba.current is None and "没有可播放" in ba.last_hint,
+          "large playlist skips iteratively without recursion overflow")
+
+    # 自动切歌时下一首失败：从失败曲目往后顺延（含回绕）
+    sp4 = _SkipProvider({"B", "D"})
+    sa5 = _skip_app(sp4, ("A", "B", "C", "D"))
+    sa5.current = sa5.tracks[0]
+    sa5._step(1)
+    check(sa5.current is not None and sa5.current["id"] == "C",
+          "auto next skips failed track to next playable")
+    sa5.current = sa5.tracks[2]  # C
+    sa5._step(1)  # D 失败，回绕到 A
+    check(sa5.current is not None and sa5.current["id"] == "A",
+          "failure at end of list wraps around to start")
 
     # ---- 本地播放时钟：FMOD 位置恒 0 时仍能推进歌词进度 ----
     clock_app = object.__new__(B.MusicApp)
