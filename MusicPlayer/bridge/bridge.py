@@ -55,6 +55,7 @@ from providers import (
     NeteaseProvider,
     QQProvider,
     SpotifyProvider,
+    netease_translation_for,
 )
 
 HOST = "127.0.0.1"
@@ -190,7 +191,7 @@ def lyric_at(lines: list[tuple[int, str]], pos_ms: int) -> str:
 
 
 def lyric_progress_at(lines: list[tuple[int, str]], pos_ms: int) -> float:
-    """当前歌词行内的进度 0..1，供游戏侧卡拉OK渐变使用；前奏返回 0。"""
+    """当前歌词行内的进度 0..1（歌词定位用）；前奏返回 0。"""
     if not lines:
         return 0.0
     current = -1
@@ -309,7 +310,6 @@ class MusicApp:
             "auto_start_bridge": bool(ui.get("auto_start_bridge", True)),
             "play_mode": mode if mode in ("sequence", "shuffle", "loop") else "sequence",
             "lyric_translation": bool(ui.get("lyric_translation", False)),
-            "lyric_karaoke": bool(ui.get("lyric_karaoke", False)),
             "lyric_color": str(ui.get("lyric_color", "F0E8D6")),
         }
         self.last_hint = ""
@@ -320,7 +320,7 @@ class MusicApp:
         self.lyric_line = ""
         self.lyric_progress = 0.0
         self.pos_ms = 0
-        # 本地播放时钟：部分环境下 FMOD_Channel_GetPosition 恒为 0，歌词/卡拉OK不能依赖它。
+        # 本地播放时钟：部分环境下 FMOD_Channel_GetPosition 恒为 0，歌词不能依赖它。
         # 从收到 play 状态起按单调时钟推进，C++ 上报的位置仅作校准（取较大值）。
         self._clockStart = 0.0
         self._clockBasePos = 0
@@ -348,7 +348,7 @@ class MusicApp:
         current = getattr(self, "ui_settings", {})
         for key, default in (("mute_game_music", True), ("lyric_subtitle", True),
                              ("show_panel_on_start", True), ("auto_start_bridge", True),
-                             ("lyric_translation", False), ("lyric_karaoke", False)):
+                             ("lyric_translation", False)):
             current[key] = bool(ui.get(key, default))
         current["lyric_position"] = "bottom" if ui.get("lyric_position") == "bottom" else "top"
         mode = ui.get("play_mode", "sequence")
@@ -360,7 +360,7 @@ class MusicApp:
         # load_lyrics 会保留 pos_ms，不会打断进度。
         if getattr(self, "current", None):
             self.load_lyrics(self.current)
-        self.update_lyric()  # 翻译/卡拉OK 开关保存后立即生效
+        self.update_lyric()  # 翻译开关保存后立即生效
 
     # ---------- 提示与歌词 ----------
     def set_hint(self, text: str, ttl: float = 0.0, panel_only: bool = False) -> None:
@@ -392,7 +392,54 @@ class MusicApp:
             return ""
         return getattr(self, "last_hint", "")
 
-    def load_lyrics(self, track: Track | None) -> None:
+    @staticmethod
+    def _lyrics_paths(source: str, track: Track):
+        lyric_dir = CACHE_PATH / "lyrics"
+        safe_id = "".join(ch for ch in f"{source}-{track.get('id', '')}" if ch.isalnum() or ch in "-_")
+        return lyric_dir, lyric_dir / f"{safe_id}.lrc", lyric_dir / f"{safe_id}.trans.lrc"
+
+    def _fetch_lyrics_text(self, track, provider, source, raw, translated, want_translation,
+                           cache_file, trans_file):
+        """补齐原文/译文并落缓存，返回 (raw, translated)。"""
+        try:
+            if hasattr(provider, "lyrics_both") and (not raw or source == "netease"):
+                fetched_raw, fetched_trans = provider.lyrics_both(track)
+                if not raw:
+                    raw = fetched_raw
+                translated = fetched_trans or translated
+            elif not raw and hasattr(provider, "lyrics"):
+                raw = provider.lyrics(track)
+            # QQ 歌词接口常有原文但 trans 为空（尤其外语歌）：按标题/歌手跨源补中文译文。
+            if want_translation and not translated:
+                translated = netease_translation_for(
+                    str(track.get("title", "")), str(track.get("artist", "")), timeout=4.0)
+        except Exception as exc:  # noqa: BLE001
+            log(f"lyrics unavailable for {track.get('title', '')}: {type(exc).__name__}: {exc}")
+            if not raw:
+                raw, translated = "", ""
+        if raw or translated:
+            try:
+                cache_file.parent.mkdir(parents=True, exist_ok=True)
+                if raw:
+                    cache_file.write_text(raw, encoding="utf-8")
+                if translated:
+                    trans_file.write_text(translated, encoding="utf-8")
+            except OSError:
+                pass
+        return raw, translated
+
+    def _lyrics_background(self, track, provider, source, raw, translated, want_translation,
+                           cache_file, trans_file):
+        raw, translated = self._fetch_lyrics_text(
+            track, provider, source, raw, translated, want_translation, cache_file, trans_file)
+        current = getattr(self, "current", None)
+        if not current or current.get("id") != track.get("id") or current.get("source") != source:
+            return  # 已经切到别的歌，丢弃过期结果
+        self.lyrics = parse_lrc(raw)
+        self.lyrics_translated = parse_lrc(translated)
+        self.update_lyric()
+
+    def load_lyrics(self, track: Track | None, background: bool = False) -> None:
         # 单测会用 object.__new__ 构造对象，属性用 getattr 兜底。
         # 注意：不重置 pos_ms——切歌/补拉译文时保留播放位置，歌词才能立即对上当前进度。
         self.lyrics = []
@@ -405,10 +452,7 @@ class MusicApp:
         provider = self.providers.get(source)
         if not provider:
             return
-        lyric_dir = CACHE_PATH / "lyrics"
-        safe_id = "".join(ch for ch in f"{source}-{track.get('id', '')}" if ch.isalnum() or ch in "-_")
-        cache_file = lyric_dir / f"{safe_id}.lrc"
-        trans_file = lyric_dir / f"{safe_id}.trans.lrc"
+        lyric_dir, cache_file, trans_file = self._lyrics_paths(source, track)
         raw = ""
         translated = ""
         for path, target in ((cache_file, "raw"), (trans_file, "trans")):
@@ -423,31 +467,20 @@ class MusicApp:
                     translated = value
         want_translation = bool((getattr(self, "ui_settings", {}) or {}).get("lyric_translation"))
         have_both = bool(raw) and (bool(translated) or not want_translation)
+        if background and not have_both:
+            # 先用缓存里的原文立即显示；补拉交给后台线程，切歌不再等外网请求。
+            self.lyrics = parse_lrc(raw)
+            self.lyrics_translated = parse_lrc(translated)
+            self.update_lyric()
+            threading.Thread(
+                target=self._lyrics_background,
+                args=(track, provider, source, raw, translated, want_translation, cache_file, trans_file),
+                name="lyrics-fetch", daemon=True,
+            ).start()
+            return
         if not have_both:
-            try:
-                if hasattr(provider, "lyrics_both"):
-                    fetched_raw, fetched_trans = provider.lyrics_both(track)
-                    # 旧缓存只有原文时，即便译文请求失败也保留原文，只用新拉到的译文补齐。
-                    if not raw:
-                        raw = fetched_raw
-                    translated = fetched_trans or translated
-                else:
-                    if not raw:
-                        raw = provider.lyrics(track) if hasattr(provider, "lyrics") else ""
-                    translated = ""
-            except Exception as exc:  # noqa: BLE001
-                log(f"lyrics unavailable for {track.get('title', '')}: {type(exc).__name__}: {exc}")
-                if not raw:
-                    raw, translated = "", ""
-            if raw or translated:
-                try:
-                    lyric_dir.mkdir(parents=True, exist_ok=True)
-                    if raw:
-                        cache_file.write_text(raw, encoding="utf-8")
-                    if translated:
-                        trans_file.write_text(translated, encoding="utf-8")
-                except OSError:
-                    pass
+            raw, translated = self._fetch_lyrics_text(
+                track, provider, source, raw, translated, want_translation, cache_file, trans_file)
         self.lyrics = parse_lrc(raw)
         self.lyrics_translated = parse_lrc(translated)
         self.update_lyric()
@@ -498,17 +531,16 @@ class MusicApp:
             pos = clock_pos
             self.pos_ms = pos
         line = lyric_at(lines, pos)
-        progress = lyric_progress_at(lines, pos)
         ui = getattr(self, "ui_settings", {}) or {}
         translated = getattr(self, "lyrics_translated", [])
         if ui.get("lyric_translation") and translated:
             translation = lyric_at(translated, pos)
             if translation and translation != line:
                 line = (line + "\n" + translation) if line else translation
-        if (line != getattr(self, "lyric_line", "") or
-                abs(progress - getattr(self, "lyric_progress", 0.0)) >= 0.002):
+        # 只在歌词行真正变化时推送，避免高频状态通知拖慢 UI。
+        if line != getattr(self, "lyric_line", ""):
             self.lyric_line = line
-            self.lyric_progress = progress
+            self.lyric_progress = lyric_progress_at(lines, pos)
             self.push_status()
 
     # ---------- 与游戏插件通信 ----------
@@ -635,7 +667,7 @@ class MusicApp:
                 self.playing = True
             self.pos_ms = 0
             self.start_clock(0)
-            self.load_lyrics(track)
+            self.load_lyrics(track, background=True)
             self.push_status()
             return
 
@@ -655,8 +687,48 @@ class MusicApp:
             self.playing = True
         self.pos_ms = 0
         self.start_clock(0)
-        self.load_lyrics(track)
+        self.load_lyrics(track, background=True)
         self.push_status()
+        self._prefetch_next()
+
+    def _prefetch_next(self) -> None:
+        """播放后后台预取下一首音频：慢网络下点歌也能命中缓存、立即切歌。"""
+        mode = getattr(self, "play_mode", "sequence")
+        if mode == "shuffle":
+            return  # 随机模式无法预测下一首
+        tracks = getattr(self, "tracks", []) or []
+        current = getattr(self, "current", None)
+        if not tracks or not current:
+            return
+        index = next((i for i, t in enumerate(tracks) if t["id"] == current["id"]), -1)
+        if index < 0:
+            return
+        target_index = index + 1
+        if target_index >= len(tracks):
+            if mode != "loop":
+                return
+            target_index = 0
+        target = tracks[target_index]
+        if self._is_vip_locked(target):
+            return
+        tid = str(target.get("id", ""))
+        if getattr(self, "_prefetching", "") == tid:
+            return
+        provider = self.providers.get(target.get("source", ""))
+        if not provider or not hasattr(provider, "resolve"):
+            return
+        self._prefetching = tid
+
+        def work() -> None:
+            try:
+                provider.resolve(target)
+            except Exception as exc:  # noqa: BLE001 - 预取失败不影响正在播的歌
+                log(f"prefetch failed for {target.get('title', '')}: {type(exc).__name__}")
+            finally:
+                if getattr(self, "_prefetching", "") == tid:
+                    self._prefetching = ""
+
+        threading.Thread(target=work, name="prefetch", daemon=True).start()
 
     def toggle(self) -> None:
         if not self.current:
@@ -946,7 +1018,7 @@ class MusicApp:
         allowed = {
             "mute_game_music", "lyric_subtitle", "show_panel_on_start", "auto_start_bridge",
             "lyric_position", "netease.enabled", "qq.enabled", "spotify.enabled", "apple.enabled",
-            "volume", "library_path", "play_mode", "lyric_translation", "lyric_karaoke", "lyric_color",
+            "volume", "library_path", "play_mode", "lyric_translation", "lyric_color",
         }
         current = load_json(SETTINGS_PATH, {"providers": {}})
         ui = current.setdefault("ui", {})
@@ -1094,7 +1166,6 @@ PAGE = """<!doctype html>
   <label>随游戏显示面板</label><div><input type="checkbox" id="ui.show_panel_on_start"> 启动游戏时显示</div>
   <label>随游戏启动桥接</label><div><input type="checkbox" id="ui.auto_start_bridge"> 关闭后需手动运行 bridge.py</div>
   <label>中文翻译</label><div><input type="checkbox" id="ui.lyric_translation"> 在原文下方显示中文翻译</div>
-  <label>卡拉OK</label><div><input type="checkbox" id="ui.lyric_karaoke"> 当前歌词按播放进度渐亮</div>
   <label>歌词颜色</label><input id="ui.lyric_color" placeholder="F0E8D6">
  </div>
  <div class="row" style="margin-top:10px"><button onclick="saveUiSettings()">保存播放器设置</button><span class="hint">默认音量当前为 <span id="ui_default_vol"></span>，用上方音量条调整即自动保存。</span></div>
@@ -1110,7 +1181,7 @@ function act(a,extra){
 function setVolume(v){fetch('/api/volume?value='+encodeURIComponent(v),{method:'POST'}).then(refresh)}
 function saveUiSettings(){
   const q=new URLSearchParams();
-  ['mute_game_music','lyric_subtitle','show_panel_on_start','auto_start_bridge','lyric_translation','lyric_karaoke'].forEach(k=>q.set(k,document.getElementById('ui.'+k).checked?'1':'0'));
+  ['mute_game_music','lyric_subtitle','show_panel_on_start','auto_start_bridge','lyric_translation'].forEach(k=>q.set(k,document.getElementById('ui.'+k).checked?'1':'0'));
   q.set('lyric_position',document.getElementById('ui.lyric_position').value);
   q.set('lyric_color',document.getElementById('ui.lyric_color').value||'F0E8D6');
   fetch('/api/settings?'+q.toString(),{method:'POST'}).then(refresh);
@@ -1130,7 +1201,7 @@ function refresh(){fetch('/api/status').then(r=>r.json()).then(s=>{
   sel.value=s.current_source;
   document.getElementById('vol').value=s.volume;
   const ui=s.settings||{};
-  for(const k of ['mute_game_music','lyric_subtitle','show_panel_on_start','auto_start_bridge','lyric_translation','lyric_karaoke']){
+  for(const k of ['mute_game_music','lyric_subtitle','show_panel_on_start','auto_start_bridge','lyric_translation']){
     const el=document.getElementById('ui.'+k); if(el) el.checked=!!ui[k];
   }
   if(document.getElementById('ui.lyric_position')) document.getElementById('ui.lyric_position').value=ui.lyric_position||'top';

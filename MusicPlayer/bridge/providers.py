@@ -20,6 +20,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
@@ -92,7 +93,7 @@ class Cache:
         url: str,
         get: Callable[..., bytes] = http_get,
         urls: list[str] | None = None,
-        timeout: float = 12.0,
+        timeout: float = 15.0,
     ) -> str:
         """下载音频到本地。url 是主地址，urls 是等价备用地址（如 QQ 的多个 CDN host）。
 
@@ -110,47 +111,56 @@ class Cache:
         }
         default_referer = referers.get(source, "https://music.163.com/")
 
-        # 备用下载方案：网络抖动/区域 403 时逐档重试，避免单次 HTTPError 直接判失败。
+        # 备用下载方案：多个 CDN host 并行竞速，首个成功即返回。
+        # 串行逐档尝试会把切歌拖成几十秒（每个 host 都可能超时）；并行后延迟取决于
+        # 最快可用通道，同时天然实现「首个 host 被限制时自动换下一个」。
         # 注意 QQ 的 purl 必须携带签名查询，去掉查询的尝试对它无效，已移除。
         candidates = [url] + [u for u in (urls or []) if u and u != url]
         alt_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/121 Safari/537.36"
         attempts: list[tuple[str, dict[str, str]]] = []
+        seen_urls: set[str] = set()
         for candidate in candidates:
-            # 每个地址先用默认头，再用浏览器头，覆盖 CDN 对 UA/Referer 敏感的情况。
+            if candidate in seen_urls:
+                continue
+            seen_urls.add(candidate)
             attempts.append((candidate, {"User-Agent": USER_AGENT, "Referer": default_referer}))
             if candidate.startswith("http://"):
                 attempts.append(("https://" + candidate[len("http://"):],
                                  {"User-Agent": USER_AGENT, "Referer": default_referer}))
         attempts.append((url, {"User-Agent": alt_ua, "Referer": default_referer, "Accept": "*/*"}))
 
-        payload = b""
-        last_error = ""
-        seen: set[tuple[str, str]] = set()
-        # 总时长上限：host/通道再多也不能把一次 resolve 拖成几分钟。
-        # 到上限后立即放弃剩余通道并报明确错误，避免连点下一首时下载线程堆积。
-        deadline = time.monotonic() + max(timeout * 3.0, 12.0)
-        for candidate, headers in attempts:
-            if time.monotonic() >= deadline:
-                last_error = "下载总时长超限"
-                break
-            key = (candidate, headers.get("User-Agent", ""))
-            if key in seen:
-                continue
-            seen.add(key)
+        # 总时长上限：无论多少通道，一次切歌的下载不会超过这个时间。
+        deadline = time.monotonic() + max(timeout * 1.5, 24.0)
+        success: list[bytes] = []
+        errors: list[str] = []
+
+        def try_one(candidate: str, headers: dict[str, str]) -> None:
+            if time.monotonic() >= deadline or success:
+                return
             try:
                 remaining = max(1.0, min(timeout, deadline - time.monotonic()))
                 payload = get(candidate, headers, remaining)
                 if payload and len(payload) >= 1024:
-                    # 缓存始终按主地址命名，保证路径稳定、可重复命中。
+                    success.append(payload)
+                elif payload:
+                    errors.append("音频下载内容过短")
+            except Exception as exc:  # noqa: BLE001 - 单通道失败不影响其他通道
+                errors.append(type(exc).__name__)
+
+        pool = ThreadPoolExecutor(max_workers=min(8, max(1, len(attempts))))
+        try:
+            futures = [pool.submit(try_one, c, h) for c, h in attempts]
+            while time.monotonic() < deadline and not success:
+                if all(f.done() for f in futures):
                     break
-                if payload:
-                    last_error = "音频下载内容过短"
-                    payload = b""
-            except Exception as exc:  # noqa: BLE001 - 单通道失败继续尝试备用通道
-                last_error = type(exc).__name__
-        if not payload:
-            raise RuntimeError(f"音频下载失败（含备用通道）: {last_error or '无可用通道'}")
-        target.write_bytes(payload)
+                time.sleep(0.02)
+        finally:
+            # 不等待仍在跑的慢通道：它们超时后自行退出，不拖住切歌。
+            pool.shutdown(wait=False, cancel_futures=True)
+        if not success:
+            raise RuntimeError(f"音频下载失败（含备用通道）: {errors[0] if errors else '下载总时长超限'}")
+        # 缓存始终按主地址命名，保证路径稳定、可重复命中。
+        target.write_bytes(success[0])
         return str(target)
 
 
@@ -382,12 +392,66 @@ class NeteaseProvider(OnlineProvider):
         return original, translated
 
 
+def netease_translation_for(
+    title: str,
+    artist: str,
+    get: Callable[..., bytes] = http_get,
+    timeout: float = 4.0,
+) -> str:
+    """按标题+歌手从网易云公开歌词接口补中文译文。
+
+    QQ 的歌词接口常有原文但 trans 字段为空（尤其日语歌），网易云的 tlyric 则通常有译文。
+    只取公开搜索/歌词接口、无需登录；匹配不上就返回空，绝不张冠李戴。
+    """
+    if not title:
+        return ""
+    query = " ".join(part for part in (title.strip(), artist.strip()) if part)
+    if not query:
+        return ""
+
+    def norm(value: Any) -> str:
+        return re.sub(r"\s+", "", str(value or "")).casefold()
+
+    try:
+        search_url = "https://music.163.com/api/search/get?" + urllib.parse.urlencode(
+            {"s": query, "type": 1, "offset": 0, "limit": 5})
+        data = parse_json(get(search_url, {"Referer": "https://music.163.com/"}, timeout))
+        songs = ((data.get("result") or {}).get("songs") or []) if isinstance(data, dict) else []
+        wanted_title = norm(title)
+        wanted_artist = norm(artist)
+        match = None
+        for song in songs:
+            if not isinstance(song, dict) or norm(song.get("name")) != wanted_title:
+                continue
+            names = song.get("artists") or song.get("ar") or []
+            joined = norm(" ".join(str(a.get("name", "")) for a in names if isinstance(a, dict)))
+            if wanted_artist and joined and wanted_artist not in joined and joined not in wanted_artist:
+                continue
+            match = song
+            break
+        if not match:
+            return ""
+        lyric_url = "https://music.163.com/api/song/lyric?" + urllib.parse.urlencode(
+            {"id": str(match.get("id", "")), "lv": "1", "kv": "1", "tv": "1", "csrf_token": ""})
+        lyric_data = parse_json(get(lyric_url, {"Referer": "https://music.163.com/"}, timeout))
+        if not isinstance(lyric_data, dict):
+            return ""
+        return str((lyric_data.get("tlyric") or {}).get("lyric") or "")
+    except Exception:  # noqa: BLE001 - 跨源补齐失败只影响译文，原文照常显示
+        return ""
+
+
 class QQProvider(OnlineProvider):
     name = "qq"
     config_key = "qq"
     hint_text = "未启用 QQ 音乐；须先点「登录 QQ」取得 cookie，才能读取账号收藏。"
     PROFILE_URL = "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg"
     PLAYLIST_URL = "https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg"
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        # vkey 签名数小时内有效：短时缓存避免每次切歌都发一次外网请求（延迟/失败主因）。
+        self._vkey_cache: dict[str, tuple[float, list[str]]] = {}
 
     def account_uin(self) -> str:
         cookie = self.credential().get("cookie", "")
@@ -565,6 +629,11 @@ class QQProvider(OnlineProvider):
         QQ 客户端能播但桥接下载失败的曲目，多数是首个 host 被区域/运营商限制，
         或单一音质文件名无 purl。这里一次请求多档文件名，再展开所有 sip host。
         """
+        # vkey 签名短时间内可复用：切歌/切回同一首不再发外网请求，降低延迟与失败率。
+        key = f"{self.account_uin() or '0'}:{mid}"
+        cached = getattr(self, "_vkey_cache", {}).get(key)
+        if cached and time.monotonic() - cached[0] < 1800.0:
+            return cached[1]
         # M500 = 192kbps MP3，是游戏 FMOD 能解的音质；M4A(C400) 不作为候选项。
         filename = f"M500{mid}.mp3"
         data = self._call(
@@ -579,6 +648,7 @@ class QQProvider(OnlineProvider):
                 "platform": "20",
                 "filename": [filename],
             },
+            timeout=8.0,  # vkey 在切歌同步路径上；8s 兼顾慢网络与不长时间卡住
         )
         reply = data.get("req") or data.get("req_0") or {}
         req = reply.get("data") or {}
@@ -593,6 +663,8 @@ class QQProvider(OnlineProvider):
         for path in paths:
             for host in hosts:
                 urls.append(f"{host}{'' if host.endswith('/') else '/'}{path}")
+        if urls:
+            getattr(self, "_vkey_cache", {})[key] = (time.monotonic(), urls)
         return urls
 
     def _vkey_url(self, mid: str, filename: str) -> str:
@@ -611,13 +683,15 @@ class QQProvider(OnlineProvider):
                 self._last_error = "QQ 音乐未返回 MP3 播放地址（版权限制或需登录）"
             return ""
 
-        # 备用下载：把多个 CDN host 交给 cache.fetch 的原生 urls 参数逐个尝试。
+        # 备用下载：把多个 CDN host 交给 cache.fetch 并行竞速，首个可用即返回。
         # 关键：绝不能在 get 回调里再展开一次所有 host——那样每个 cache 通道都会
         # 重跑全部 host，attempt 数变成 host×通道的乘积，单个 resolve 可能阻塞数分钟；
         # 连点「下一首」会让多个下载线程堆积，桥接无响应，进而拖住游戏 UI。
-        # cache.fetch 已按 [主地址] + urls 逐档尝试并保留签名查询，直接用即可。
+        # cache.fetch 已保留 purl 的签名查询，直接用即可。
         primary = urls[0]
-        return self.cache.fetch(self.name, mid, primary, self._get, urls=urls, timeout=8.0)
+        # 超时过长会卡切歌、过短在慢网络下频繁 HTTP 失败；预取在后台先下载，
+        # 用户点歌时通常已命中缓存，这里的 12s 只是兜底。
+        return self.cache.fetch(self.name, mid, primary, self._get, urls=urls, timeout=12.0)
 
     @staticmethod
     def _replace_host(url: str, candidate: str) -> str:

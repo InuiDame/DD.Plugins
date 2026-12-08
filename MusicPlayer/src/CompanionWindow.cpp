@@ -87,7 +87,6 @@ namespace MusicPlayer::CompanionWindow
 		constexpr int kIdSetLibrary = 140;
 		constexpr int kIdSaveSettings = 141;
 		constexpr int kIdSetTranslation = 142;
-		constexpr int kIdSetKaraoke = 143;
 		constexpr int kIdSetColor = 144;
 		// 账户层（可折叠）
 		constexpr int kIdAccounts = 121;
@@ -127,7 +126,6 @@ namespace MusicPlayer::CompanionWindow
 		HWND                      g_positionCombo = nullptr;
 		HWND                      g_libraryEdit = nullptr;
 		HWND                      g_setTranslation = nullptr;
-		HWND                      g_setKaraoke = nullptr;
 		HWND                      g_setColorEdit = nullptr;
 		HWND                      g_loginStatus = nullptr;
 		HWND                      g_accountControls[6]{}; // 5 个账户按钮 + 登录状态
@@ -631,8 +629,6 @@ namespace MusicPlayer::CompanionWindow
 					reinterpret_cast<LPARAM>(position.c_str())), 0);
 			::SendMessageW(g_setTranslation, BM_SETCHECK,
 				a_settings.value("lyric_translation", false) ? BST_CHECKED : BST_UNCHECKED, 0);
-			::SendMessageW(g_setKaraoke, BM_SETCHECK,
-				a_settings.value("lyric_karaoke", false) ? BST_CHECKED : BST_UNCHECKED, 0);
 			SetText(g_setColorEdit, a_settings.value("lyric_color", std::string{ "F0E8D6" }));
 			for (const auto& provider : a_providers) {
 				const auto name = provider.value("name", "");
@@ -659,7 +655,6 @@ namespace MusicPlayer::CompanionWindow
 			query += "&auto_start_bridge=" + std::string{ flag(g_setAutoBridge) };
 			query += "&lyric_position=" + UrlEncode(position);
 			query += "&lyric_translation=" + std::string{ flag(g_setTranslation) };
-			query += "&lyric_karaoke=" + std::string{ flag(g_setKaraoke) };
 			query += "&lyric_color=" + UrlEncode(WideToUtf8(GetWindowTextUtf8(g_setColorEdit)));
 			query += "&netease.enabled=" + std::string{ flag(g_setNetease) };
 			query += "&qq.enabled=" + std::string{ flag(g_setQQ) };
@@ -677,7 +672,6 @@ namespace MusicPlayer::CompanionWindow
 					{ "auto_start_bridge", flag(g_setAutoBridge) },
 					{ "lyric_subtitle_position", position },
 					{ "lyric_translation", flag(g_setTranslation) },
-					{ "lyric_karaoke", flag(g_setKaraoke) },
 					{ "lyric_color", WideToUtf8(GetWindowTextUtf8(g_setColorEdit)) },
 					{ "volume", std::to_string(g_volume) },
 				};
@@ -1002,15 +996,14 @@ namespace MusicPlayer::CompanionWindow
 					reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdSetLibrary)), instance, nullptr);
 				RememberSettingControl(g_libraryEdit);
 
-				// 歌词显示设置：中文翻译、卡拉OK 渐变与歌词颜色。
+				// 歌词显示设置：中文翻译与歌词颜色。
 				g_setTranslation = AddSettingCheckbox(a_window, L"中文翻译", kIdSetTranslation, 16, kSettingsY + 110, 88);
-				g_setKaraoke = AddSettingCheckbox(a_window, L"卡拉OK", kIdSetKaraoke, 110, kSettingsY + 110, 88);
-				AddSettingStatic(a_window, L"歌词颜色", 0, 206, kSettingsY + 112, 58);
+				AddSettingStatic(a_window, L"歌词颜色", 0, 120, kSettingsY + 112, 58);
 				g_setColorEdit = ::CreateWindowExW(0, L"EDIT", L"F0E8D6",
-					WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 268, kSettingsY + 110, 84, 26, a_window,
+					WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 182, kSettingsY + 110, 84, 26, a_window,
 					reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdSetColor)), instance, nullptr);
 				RememberSettingControl(g_setColorEdit);
-				AddSettingStatic(a_window, L"6 位 RGB，如 F0E8D6", 0, 358, kSettingsY + 112, 220);
+				AddSettingStatic(a_window, L"6 位 RGB，如 F0E8D6", 0, 272, kSettingsY + 112, 220);
 				::SetWindowTheme(g_setColorEdit, L"DarkMode_Explorer", nullptr);
 				SetRounded(g_setColorEdit, 8);
 				::SendMessageW(g_setColorEdit, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE);
@@ -1024,7 +1017,7 @@ namespace MusicPlayer::CompanionWindow
 					L"快捷键 Alt+M 显隐；Ctrl+Alt+Home 播放/暂停、End 停止、←/→ 切歌、↑/↓ 音量",
 					0, 16, kSettingsY + 180, 588, 24);
 				AddSettingStatic(a_window,
-					L"歌词：网易云/QQ 拉取 LRC 与中文翻译；卡拉OK 渐亮；无歌词静默跳过",
+					L"歌词：网易云/QQ 拉取 LRC；开启翻译后自动匹配中文译文；无歌词静默跳过",
 					0, 16, kSettingsY + 212, 588, 24);
 				for (const HWND control : g_settingsControls) {
 					if (control) {

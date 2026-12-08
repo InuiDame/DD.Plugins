@@ -414,11 +414,11 @@ def main() -> None:
         check(snap8["settings"]["lyric_subtitle"] is False and snap8["settings"]["lyric_position"] == "bottom",
               "snapshot exposes UI settings for live plugin apply")
         app4.handle_action("settings", {
-            "lyric_translation": ["1"], "lyric_karaoke": ["1"],
+            "lyric_translation": ["1"],
             "lyric_color": ["FFD700"], "play_mode": ["loop"],
         })
         saved = json.loads(temp_settings.read_text(encoding="utf-8"))
-        check(saved["ui"]["lyric_translation"] is True and saved["ui"]["lyric_karaoke"] is True
+        check(saved["ui"]["lyric_translation"] is True
               and saved["ui"]["lyric_color"] == "FFD700" and saved["ui"]["play_mode"] == "loop",
               "lyric display and play mode settings persist")
 
@@ -507,6 +507,62 @@ def main() -> None:
     check("译文" in lyric_app.lyric_line and "原文" in lyric_app.lyric_line,
           "cached original only still fetches and merges translation when enabled")
 
+    # ---- 跨源中文译文：QQ 歌词接口 trans 为空时，按标题/歌手从网易云补齐 ----
+    net_calls = []
+
+    def net_get(url, headers=None, timeout=10):
+        net_calls.append(url)
+        if "search/get" in url:
+            return json.dumps({"result": {"songs": [
+                {"id": 777, "name": "尊さを", "artists": [{"name": "ヒバナ"}]},
+            ]}}).encode()
+        if "song/lyric" in url:
+            return json.dumps({"tlyric": {"lyric": "[00:01]译文\n"},
+                               "lrc": {"lyric": "[00:01]原文\n"}}).encode()
+        return b""
+
+    got = P.netease_translation_for("尊さを", "ヒバナ", net_get)
+    check("译文" in got and len(net_calls) == 2,
+          "cross-source translation fetches matched netease lyric")
+    check(P.netease_translation_for("毫不相干的歌名", "没人", net_get) == "",
+          "cross-source translation refuses mismatched title")
+
+    # ---- 切歌不阻塞：歌词补拉走后台线程 ----
+    class _SlowLyricProvider:
+        def lyrics_both(self, t):
+            time.sleep(0.3)
+            return "[00:01]慢原文\n", "[00:01]慢译文\n"
+
+    slow_app = object.__new__(B.MusicApp)
+    slow_app.providers = {"qq": _SlowLyricProvider()}
+    slow_app.ui_settings = {"lyric_translation": False}
+    slow_app.current = B.Track.make("bg-slow-unique", "Song", "A", "qq")
+    slow_app.push_status = lambda: None
+    slow_app.pos_ms = 0
+    t0 = time.monotonic()
+    slow_app.load_lyrics(slow_app.current, background=True)
+    elapsed = time.monotonic() - t0
+    check(elapsed < 0.1, f"background lyric load does not block switch ({elapsed:.3f}s)")
+
+    # ---- 后台预取：播放当前曲时提前把下一首下载到缓存 ----
+    prefetched = []
+
+    class _PrefetchProvider:
+        def resolve(self, t):
+            prefetched.append(t["id"])
+            return "cache/path.mp3"
+
+    pa = object.__new__(B.MusicApp)
+    pa.providers = {"qq": _PrefetchProvider()}
+    pa.tracks = [B.Track.make("P1", "Song1", "A", "qq"),
+                 B.Track.make("P2", "Song2", "A", "qq")]
+    pa.current = pa.tracks[0]
+    pa.play_mode = "sequence"
+    pa._prefetch_next()
+    time.sleep(0.05)
+    check("P2" in prefetched, "next track is prefetched in background")
+    check(getattr(pa, "_prefetching", "") == "", "prefetch flag cleared after completion")
+
     check(B.ERROR_HINT_TTL_SEC <= 8.0, "play error TTL shortened and confined to panel")
 
     # ---- 本地播放时钟：FMOD 位置恒 0 时仍能推进歌词进度 ----
@@ -584,6 +640,42 @@ def main() -> None:
     # 核心回归：attempt 次数有上限，不能是 host 数 × cache 通道数的乘积爆炸
     # （旧实现在 get 回调里再展开全部 host，单个 resolve 可能阻塞数分钟）。
     check(len(calls) > 0 and len(calls) <= 8, f"resolve download attempts bounded (got {len(calls)})")
+
+    # ---- vkey 短时缓存：同一首歌切走再切回不重复发外网请求 ----
+    vkey_calls = []
+
+    def vkey_get(url, headers=None, timeout=10):
+        vkey_calls.append(url)
+        return json.dumps({"req": {"code": 0, "data": {
+            "sip": ["https://a.qqmusic.qq.com/"],
+            "midurlinfo": [{"purl": "M500CACHEMID.mp3?vkey=VK"}],
+        }}}).encode()
+
+    qc = P.QQProvider({"providers": {"qq": {"enabled": True, "cookie": "uin=928"}}}, set(),
+                      cache, vkey_get, vkey_get)
+    u1 = qc._vkey_candidates("CACHEMID")
+    u2 = qc._vkey_candidates("CACHEMID")
+    check(u1 == u2 and len(vkey_calls) == 1, "vkey cached within TTL (no repeated network)")
+
+    # ---- 并行下载：慢 host 不拖住快 host ----
+    race_calls = []
+
+    def race_get(url, headers=None, timeout=10):
+        race_calls.append(url)
+        if "slow" in url:
+            time.sleep(0.5)
+            raise OSError("slow host blocked")
+        return b"x" * 2048
+
+    with tempfile.TemporaryDirectory() as tmp:
+        race_cache = P.Cache(Path(tmp))
+        t0 = time.monotonic()
+        raced = race_cache.fetch("qq", "RACE1", "https://slow.qqmusic.qq.com/a.mp3",
+                                 race_get, urls=["https://fast.qqmusic.qq.com/a.mp3"], timeout=3.0)
+        raced_elapsed = time.monotonic() - t0
+    check(bool(raced) and raced_elapsed < 0.3,
+          f"parallel download uses fast host without waiting for slow ({raced_elapsed:.3f}s)")
+    check(any("fast.qqmusic" in u for u in race_calls), "parallel download reaches fallback host")
 
     B.CACHE_PATH = original_cache_path
 

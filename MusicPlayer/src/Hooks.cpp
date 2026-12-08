@@ -46,8 +46,6 @@ namespace MusicPlayer::Hooks
 			SubtitleOverlay::SetEnabled(a_status.lyricSubtitle);
 			SubtitleOverlay::SetPosition(a_status.lyricPosition);
 			SubtitleOverlay::SetColor(a_status.lyricColor);
-			SubtitleOverlay::SetKaraoke(a_status.lyricKaraoke);
-			SubtitleOverlay::SetProgress(a_status.lyricProgress);
 
 			// 字幕层只显示歌词。播放错误改由播放器面板独立提示行显示，不占用歌词位置。
 			SubtitleOverlay::SetLyric(a_status.lyric);
@@ -88,8 +86,8 @@ namespace MusicPlayer::Hooks
 				std::uint64_t ticks = 0;
 				while (!g_playbackStop.load()) {
 					Playback::Update();
-					// 每 40ms 回报本地 FMOD 播放位置：卡拉OK逐字渐亮需要比 500ms 更细的进度粒度。
-					if (++ticks % 4 == 0) {
+					// 本地 FMOD 播放位置仅用于校准桥接时钟，200ms 回报足够。
+					if (++ticks % 20 == 0) {
 						g_client.Send(Protocol::Command::Pos,
 							std::to_string(Playback::GetPositionMs()));
 					}
@@ -216,8 +214,7 @@ namespace MusicPlayer::Hooks
 		subtitle.enabled = config.lyricSubtitle;
 		subtitle.position = config.lyricSubtitlePosition;
 		subtitle.color = config.lyricColor;
-		subtitle.karaoke = config.lyricKaraoke;
-			subtitle.gameRoot = gameRoot.string();
+		subtitle.gameRoot = gameRoot.string();
 			SubtitleOverlay::Start(subtitle);
 		} catch (const std::exception& error) {
 			WARN("lyric subtitle aborted: {}", error.what());

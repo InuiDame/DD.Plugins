@@ -21,7 +21,6 @@ namespace MusicPlayer
 		bool         lyricSubtitle = true;     // 歌词走游戏原生风格字幕层
 		std::string  lyricSubtitlePosition = "top"; // top | bottom
 		std::string  lyricColor = "F0E8D6"; // 歌词颜色，6 位 RGB
-		bool         lyricKaraoke = false; // 卡拉OK：当前行按进度渐亮
 		bool         lyricTranslation = false; // 显示中文翻译行
 		std::string  playMode = "sequence"; // sequence | shuffle | loop
 		std::string  busPaths       = "bus:/music,bus:/Music,bus:/Master/Music,bus:/Master/music";

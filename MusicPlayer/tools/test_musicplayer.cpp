@@ -91,8 +91,8 @@ int main()
 	Check(defaults.bridgePort == 17321, "default bridge port");
 	Check(defaults.autoStartBridge && defaults.showPanelOnStart, "default mod-like autostart");
 	Check(defaults.bridgeUiPort == 17322 && defaults.bridgePython.empty(), "default ui port and auto python");
-	Check(defaults.lyricColor == "F0E8D6" && !defaults.lyricKaraoke && !defaults.lyricTranslation,
-		"default lyric color/karaoke/translation");
+	Check(defaults.lyricColor == "F0E8D6" && !defaults.lyricTranslation,
+		"default lyric color/translation");
 	Check(defaults.playMode == "sequence", "default play mode is sequence");
 
 	std::vector<std::string> warnings;
@@ -109,7 +109,6 @@ show_panel_on_start=0
 bridge_ui_port=18080
 bridge_python=C:/Python/pythonw.exe
 lyric_color=FFD700
-lyric_karaoke=1
 lyric_translation=1
 play_mode=shuffle
 )", &warnings);
@@ -121,8 +120,8 @@ play_mode=shuffle
 	Check(!parsed.autoStartBridge && !parsed.showPanelOnStart, "parse autostart flags");
 	Check(parsed.bridgeUiPort == 18080, "parse bridge ui port");
 	Check(parsed.bridgePython == "C:/Python/pythonw.exe", "parse explicit python path");
-	Check(parsed.lyricColor == "FFD700" && parsed.lyricKaraoke && parsed.lyricTranslation,
-		"parse lyric color/karaoke/translation");
+	Check(parsed.lyricColor == "FFD700" && parsed.lyricTranslation,
+		"parse lyric color/translation");
 	Check(parsed.playMode == "shuffle", "parse play mode");
 
 	const auto templateText = ConfigTemplate();
@@ -130,7 +129,7 @@ play_mode=shuffle
 	                        "auto_start_bridge", "show_panel_on_start", "music_bus_paths",
 	                        "bridge_host", "bridge_port", "bridge_ui_port", "bridge_python", "volume",
 	                        "lyric_subtitle", "lyric_subtitle_position", "lyric_color",
-	                        "lyric_karaoke", "lyric_translation", "play_mode" }) {
+	                        "lyric_translation", "play_mode" }) {
 		Check(templateText.find(key) != std::string::npos, std::string("template contains ").append(key).c_str());
 	}
 
@@ -216,9 +215,7 @@ play_mode=shuffle
 	status.muteGameMusic = false;
 	status.lyricSubtitle = false;
 	status.lyricPosition = "bottom";
-	status.lyricProgress = 0.42f;
 	status.lyricColor = "FFD700";
-	status.lyricKaraoke = true;
 	status.playMode = "loop";
 	std::string error;
 	const auto roundtrip = ParseStatus(MakeStatus(status), &error);
@@ -231,9 +228,8 @@ play_mode=shuffle
 		Check(roundtrip->error == status.error && !roundtrip->error.empty(), "status play error kept separate from info hint");
 		Check(!roundtrip->muteGameMusic && !roundtrip->lyricSubtitle && roundtrip->lyricPosition == "bottom",
 			"status settings roundtrip for live apply");
-		Check(roundtrip->lyricProgress > 0.41f && roundtrip->lyricProgress < 0.43f &&
-			roundtrip->lyricColor == "FFD700" && roundtrip->lyricKaraoke && roundtrip->playMode == "loop",
-			"status lyric display and play mode roundtrip");
+		Check(roundtrip->lyricColor == "FFD700" && roundtrip->playMode == "loop",
+			"status lyric color and play mode roundtrip");
 	}
 	const auto clamped = ParseStatus(R"({"t":"status","state":"playing","volume":2.5})", &error);
 	Check(clamped.has_value() && clamped->volume == 1.0f, "status volume clamped to 1");

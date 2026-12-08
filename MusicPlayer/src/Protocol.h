@@ -28,9 +28,7 @@ namespace MusicPlayer::Protocol
 		std::string   hint;                // 常驻信息提示，只在控制台显示
 		std::string   error;               // 带 15 秒 TTL 的播放错误，进字幕层
 		std::string   lyric;               // 当前歌词行（含可选的中文翻译行），送入字幕层
-		float         lyricProgress = 0.0f; // 当前行内进度 0..1，卡拉OK 渐变用
 		std::string   lyricColor = "F0E8D6"; // 歌词颜色，6 位十六进制 RGB
-		bool          lyricKaraoke = false; // 卡拉OK 逐字渐变
 		std::string   playMode = "sequence"; // sequence | shuffle | loop
 		bool          muteGameMusic = true;
 		bool          lyricSubtitle = true;

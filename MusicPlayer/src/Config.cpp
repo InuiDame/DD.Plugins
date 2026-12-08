@@ -120,8 +120,6 @@ namespace MusicPlayer
 				} else {
 					ok = false;
 				}
-			} else if (key == "lyric_karaoke") {
-				ok = ParseBool(val, result.lyricKaraoke);
 			} else if (key == "lyric_translation") {
 				ok = ParseBool(val, result.lyricTranslation);
 			} else if (key == "play_mode") {
@@ -214,9 +212,8 @@ lyric_subtitle=1
 # 歌词字幕位置：top = 屏幕上方，bottom = 屏幕下方
 lyric_subtitle_position=top
 
-# 歌词颜色（6 位 RGB，如 F0E8D6）；卡拉OK = 当前行按进度渐亮；翻译 = 显示中文翻译行
+# 歌词颜色（6 位 RGB，如 F0E8D6）；翻译 = 显示中文翻译行
 lyric_color=F0E8D6
-lyric_karaoke=0
 lyric_translation=0
 
 # 播放模式：sequence 顺序 / shuffle 随机 / loop 循环
