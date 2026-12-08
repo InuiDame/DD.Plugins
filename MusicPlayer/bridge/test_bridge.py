@@ -678,6 +678,113 @@ def main() -> None:
     check(sa5.current is not None and sa5.current["id"] == "A",
           "failure at end of list wraps around to start")
 
+    # ---- 切歌代号：旧的自动顺延被新的手动切歌作废，不得覆盖 ----
+    # 模拟旧顺延在 resolve 里阻塞：期间用户手动切歌到能播曲目，
+    # 旧 resolve 返回后必须停手，不能把用户切到的歌覆盖掉。
+    class _BlockingProvider:
+        def __init__(self):
+            self.entered = _threading.Event()
+            self.release = _threading.Event()
+            self.played: list[str] = []
+
+        def vip_status(self):
+            return {"label": "测试", "is_vip": False, "known": True}
+
+        def hint(self):
+            return "HTTP 错误（测试）"
+
+        def lyrics_both(self, track):
+            return "", ""
+
+        def resolve(self, track):
+            if track["id"] == "SLOW":
+                self.entered.set()
+                self.release.wait(5)  # 旧流程卡在下载
+                return ""
+            self.played.append(track["id"])
+            return r"C:\cache\fake.mp3"
+
+    bp = _BlockingProvider()
+    race_app = _skip_app(bp, ("SLOW", "NEXT", "MANUAL"))
+    output: list[str] = []
+    original_log = B.log
+    B.log = lambda msg: None
+
+    def old_flow():
+        race_app.play_track(race_app.tracks[0])  # SLOW 阻塞 → 失败 → 顺延 NEXT
+
+    t_old = _threading.Thread(target=old_flow, daemon=True)
+    t_old.start()
+    check(bp.entered.wait(2), "stale check: old flow blocks inside resolve")
+    # 用户手动切歌到 MANUAL，分配新代号
+    race_app.play_track(race_app.tracks[2])
+    check(race_app.current is not None and race_app.current["id"] == "MANUAL",
+          "manual switch plays chosen track immediately")
+    bp.release.set()  # 旧下载恢复
+    t_old.join(2)
+    B.log = original_log
+    check(race_app.current is not None and race_app.current["id"] == "MANUAL",
+          "stale auto-skip does not overwrite manual switch")
+    check("NEXT" not in bp.played, "stale flow never plays its skipped candidate")
+
+    # ---- QQ 下载失败回退网易云源 ----
+    class _FallbackNetease:
+        def __init__(self):
+            self.searched = []
+
+        def enabled(self):
+            return True
+
+        def search(self, query):
+            self.searched.append(query)
+            return [
+                {"id": "N1", "title": "目标歌曲", "artist": "其他歌手", "source": "netease"},
+                {"id": "N2", "title": "目标歌曲", "artist": "正确歌手", "source": "netease"},
+            ]
+
+        def resolve(self, track):
+            return r"C:\cache\netease.mp3" if track["id"] == "N2" else ""
+
+        def lyrics_both(self, track):
+            return "", ""
+
+    class _QqFailProvider:
+        def vip_status(self):
+            return {"label": "QQ 非会员", "is_vip": False, "known": True}
+
+        def hint(self):
+            return "QQ HTTP 503"
+
+        def resolve(self, track):
+            return ""
+
+        def lyrics_both(self, track):
+            return "", ""
+
+    fn = _FallbackNetease()
+    fb_app = _skip_app(_QqFailProvider(), ("Q1", "Q2"))
+    fb_app.providers["netease"] = fn
+    fb_app.tracks = [B.Track(id="Q1", title="目标歌曲 ", artist="正确歌手", source="qq"),
+                     B.Track(id="Q2", title="另一首", artist="X", source="qq")]
+    fb_app.play_track(fb_app.tracks[0])
+    check("目标歌曲" in "".join(fn.searched), "QQ failure triggers netease fallback search")
+    check(fb_app.current is not None and fb_app.current["id"] == "Q1"
+          and fb_app.current["path"] == r"C:\cache\netease.mp3",
+          "netease fallback plays matching track with same identity")
+
+    # 歌名/歌手不匹配时绝不回退，避免张冠李戴
+    fn2 = _FallbackNetease()
+    fb2 = _skip_app(_QqFailProvider(), ("Q1",))
+    fb2.providers["netease"] = fn2
+    fb2.tracks = [B.Track(id="Q1", title="完全不相干", artist="无名", source="qq")]
+    original_log = B.log
+    B.log = lambda msg: None
+    try:
+        fb2.play_track(fb2.tracks[0])
+    finally:
+        B.log = original_log
+    check(fb2.current is None, "netease fallback refuses mismatched title")
+
     # ---- 本地播放时钟：FMOD 位置恒 0 时仍能推进歌词进度 ----
     clock_app = object.__new__(B.MusicApp)
     clock_app._posLock = __import__("threading").Lock()

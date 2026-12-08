@@ -645,13 +645,27 @@ class MusicApp:
         provider = self.providers.get(track.get("source", ""))
         return bool(provider and not provider.vip_status().get("is_vip"))
 
+    def _new_seek(self) -> int:
+        """用户主动切歌：递增代号，作废之前仍在后台下载/顺延的旧流程。"""
+        with self._state_lock:
+            self._seek_epoch = getattr(self, "_seek_epoch", 0) + 1
+            return self._seek_epoch
+
+    def _seek_stale(self, epoch: int) -> bool:
+        """旧流程被新的手动切歌取代时返回 True，调用方必须立即停止、不得改状态。"""
+        return epoch != getattr(self, "_seek_epoch", 0)
+
     def play_track(self, track: Track, explicit: bool = False,
-                   _skip: set[str] | None = None) -> None:
-        # 会员曲目 / 下载失败都不停播：记下失败曲目后顺延到下一首可播曲目。
-        # 顺延用迭代而非递归：QQ 收藏可达数千首，递归会撞 Python 深度上限。
-        # skip 保证每首最多尝试一次，不会死循环；explicit 保留兼容。
+                   _skip: set[str] | None = None,
+                   _epoch: int | None = None) -> None:
+        # 用户主动切歌会分配新代号；顺延/跨源重试沿用同一代号。
+        # 每次可能阻塞的 resolve 前后都校验代号：期间用户点了别的歌就立刻停手，
+        # 否则旧顺延恢复后会覆盖用户刚切到的能播曲目。
+        epoch = self._new_seek() if _epoch is None else _epoch
         skip = _skip if _skip is not None else set()
         while True:
+            if self._seek_stale(epoch):
+                return
             if self._is_vip_locked(track):
                 source = track.get("source", "")
                 status = self.providers[source].vip_status() if source in self.providers else {}
@@ -663,10 +677,14 @@ class MusicApp:
                 # Spotify 有 Premium token + SDK 设备时走官方浏览器播放器，音流不落地；
                 # 游戏侧只负责静音 BGM，path 留空表示不调用本地 FMOD。
                 if track.get("source") == "spotify" and self.spotify_device and SPOTIFY.access_token():
+                    if self._seek_stale(epoch):
+                        return
                     uri = f"spotify:track:{track.get('id', '')}"
                     self.spotify_control = {"action": "play", "uri": uri}
                     self.spotify_external = True
                     with self._state_lock:
+                        if self._seek_stale(epoch):
+                            return
                         self.current = track
                         self.playing = True
                     self.pos_ms = 0
@@ -680,9 +698,18 @@ class MusicApp:
                     self.spotify_external = False
                 provider = self.providers.get(track.get("source", "local"))
                 path = provider.resolve(track) if provider else ""
+                # QQ 直链偶发 HTTP 失败，但同一首歌网易云往往有可播版本：按歌名+歌手回退。
+                if not path and track.get("source") == "qq":
+                    if self._seek_stale(epoch):
+                        return
+                    path = self._resolve_from_netease(track)
+                if self._seek_stale(epoch):
+                    return  # 下载期间用户已手动切歌，丢弃这次结果
                 if path:
                     track["path"] = path
                     with self._state_lock:
+                        if self._seek_stale(epoch):
+                            return
                         self.current = track
                         self.playing = True
                     self.pos_ms = 0
@@ -697,12 +724,52 @@ class MusicApp:
                 log(self.current_hint())
                 self.push_status()
 
+            if self._seek_stale(epoch):
+                return
             candidate = self._next_playable(track, skip)
             if candidate is None:
                 self.set_hint("播放列表中没有可播放的曲目", ERROR_HINT_TTL_SEC)
                 self.push_status()
                 return
             track = candidate
+
+    def _resolve_from_netease(self, track: Track) -> str:
+        """QQ 下载失败时按歌名+歌手在网易云找同一首歌并返回可播直链；不匹配就不播。"""
+        provider = self.providers.get("netease")
+        if not provider or not hasattr(provider, "search") or not provider.enabled():
+            return ""
+        title = str(track.get("title", "")).strip()
+        artist = str(track.get("artist", "")).strip()
+        if not title:
+            return ""
+        query = " ".join(part for part in (title, artist) if part)
+        try:
+            results = provider.search(query)
+        except Exception as exc:  # noqa: BLE001 - 回退失败不影响原错误处理
+            log(f"netease fallback search failed: {type(exc).__name__}")
+            return ""
+
+        def norm(value: Any) -> str:
+            return re.sub(r"\s+", "", str(value or "")).casefold()
+
+        wanted_title = norm(title)
+        wanted_artist = norm(artist)
+        for candidate in results:
+            if not isinstance(candidate, dict) or norm(candidate.get("title")) != wanted_title:
+                continue
+            candidate_artist = norm(candidate.get("artist"))
+            if wanted_artist and candidate_artist and \
+                    wanted_artist not in candidate_artist and candidate_artist not in wanted_artist:
+                continue
+            try:
+                path = provider.resolve(candidate)
+            except Exception as exc:  # noqa: BLE001
+                log(f"netease fallback resolve failed: {type(exc).__name__}")
+                continue
+            if path:
+                log(f"qq track '{title}' fell back to netease id={candidate.get('id', '')}")
+                return path
+        return ""
 
     def _next_playable(self, failed: Track, skip: set[str]) -> Track | None:
         """从失败曲目往后找下一首可播曲目；顺序模式失败也回绕，避免末尾停播。"""
@@ -780,6 +847,7 @@ class MusicApp:
 
     def stop(self) -> None:
         with self._state_lock:
+            self._seek_epoch = getattr(self, "_seek_epoch", 0) + 1  # 作废正在下载的旧顺延
             self.playing = False
             self.current = None
         self.stop_clock()
