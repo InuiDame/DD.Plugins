@@ -41,6 +41,9 @@ namespace MusicPlayer::Hooks
 			g_muteGameMusic = a_status.muteGameMusic;
 			SubtitleOverlay::SetEnabled(a_status.lyricSubtitle);
 			SubtitleOverlay::SetPosition(a_status.lyricPosition);
+			SubtitleOverlay::SetColor(a_status.lyricColor);
+			SubtitleOverlay::SetKaraoke(a_status.lyricKaraoke);
+			SubtitleOverlay::SetProgress(a_status.lyricProgress);
 
 			// 只有带 TTL 的播放错误进字幕层；「已读取歌单」这类常驻信息不得盖住歌词。
 			SubtitleOverlay::SetLyric(a_status.lyric);
@@ -204,8 +207,10 @@ namespace MusicPlayer::Hooks
 		INFO("stage: lyric subtitle overlay");
 		try {
 			SubtitleOverlay::Options subtitle;
-			subtitle.enabled = config.lyricSubtitle;
-			subtitle.position = config.lyricSubtitlePosition;
+		subtitle.enabled = config.lyricSubtitle;
+		subtitle.position = config.lyricSubtitlePosition;
+		subtitle.color = config.lyricColor;
+		subtitle.karaoke = config.lyricKaraoke;
 			subtitle.gameRoot = gameRoot.string();
 			SubtitleOverlay::Start(subtitle);
 		} catch (const std::exception& error) {

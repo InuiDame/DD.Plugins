@@ -91,6 +91,9 @@ int main()
 	Check(defaults.bridgePort == 17321, "default bridge port");
 	Check(defaults.autoStartBridge && defaults.showPanelOnStart, "default mod-like autostart");
 	Check(defaults.bridgeUiPort == 17322 && defaults.bridgePython.empty(), "default ui port and auto python");
+	Check(defaults.lyricColor == "F0E8D6" && !defaults.lyricKaraoke && !defaults.lyricTranslation,
+		"default lyric color/karaoke/translation");
+	Check(defaults.playMode == "sequence", "default play mode is sequence");
 
 	std::vector<std::string> warnings;
 	const auto parsed = ParseConfig(R"(
@@ -105,6 +108,10 @@ auto_start_bridge=0
 show_panel_on_start=0
 bridge_ui_port=18080
 bridge_python=C:/Python/pythonw.exe
+lyric_color=FFD700
+lyric_karaoke=1
+lyric_translation=1
+play_mode=shuffle
 )", &warnings);
 	Check(parsed.enabled, "parse enabled=1");
 	Check(!parsed.muteGameMusic, "parse mute_game_music=0");
@@ -114,12 +121,16 @@ bridge_python=C:/Python/pythonw.exe
 	Check(!parsed.autoStartBridge && !parsed.showPanelOnStart, "parse autostart flags");
 	Check(parsed.bridgeUiPort == 18080, "parse bridge ui port");
 	Check(parsed.bridgePython == "C:/Python/pythonw.exe", "parse explicit python path");
+	Check(parsed.lyricColor == "FFD700" && parsed.lyricKaraoke && parsed.lyricTranslation,
+		"parse lyric color/karaoke/translation");
+	Check(parsed.playMode == "shuffle", "parse play mode");
 
 	const auto templateText = ConfigTemplate();
 	for (const auto key : { "enabled", "mute_game_music", "restore_on_stop", "hotkeys",
 	                        "auto_start_bridge", "show_panel_on_start", "music_bus_paths",
 	                        "bridge_host", "bridge_port", "bridge_ui_port", "bridge_python", "volume",
-	                        "lyric_subtitle", "lyric_subtitle_position" }) {
+	                        "lyric_subtitle", "lyric_subtitle_position", "lyric_color",
+	                        "lyric_karaoke", "lyric_translation", "play_mode" }) {
 		Check(templateText.find(key) != std::string::npos, std::string("template contains ").append(key).c_str());
 	}
 
@@ -183,6 +194,9 @@ bridge_python=C:/Python/pythonw.exe
 	using namespace Protocol;
 	Check(ParseCommand("next") == Command::Next, "parse command next");
 	Check(ParseCommand("pos") == Command::Pos, "parse command pos");
+	Check(ParseCommand("mode") == Command::Mode, "parse command mode");
+	Check(MakeMessage(Command::Mode, "cycle").find("\"arg\":\"cycle\"") != std::string::npos,
+		"mode command arg serialized");
 	Check(ParseCommand("nope") == std::nullopt, "reject unknown command");
 	Check(MakeMessage(Command::Volume, "0.05").find("\"arg\":\"0.05\"") != std::string::npos, "command arg serialized");
 
@@ -202,6 +216,10 @@ bridge_python=C:/Python/pythonw.exe
 	status.muteGameMusic = false;
 	status.lyricSubtitle = false;
 	status.lyricPosition = "bottom";
+	status.lyricProgress = 0.42f;
+	status.lyricColor = "FFD700";
+	status.lyricKaraoke = true;
+	status.playMode = "loop";
 	std::string error;
 	const auto roundtrip = ParseStatus(MakeStatus(status), &error);
 	Check(roundtrip.has_value(), "status roundtrip parses");
@@ -213,11 +231,16 @@ bridge_python=C:/Python/pythonw.exe
 		Check(roundtrip->error == status.error && !roundtrip->error.empty(), "status play error kept separate from info hint");
 		Check(!roundtrip->muteGameMusic && !roundtrip->lyricSubtitle && roundtrip->lyricPosition == "bottom",
 			"status settings roundtrip for live apply");
+		Check(roundtrip->lyricProgress > 0.41f && roundtrip->lyricProgress < 0.43f &&
+			roundtrip->lyricColor == "FFD700" && roundtrip->lyricKaraoke && roundtrip->playMode == "loop",
+			"status lyric display and play mode roundtrip");
 	}
 	const auto clamped = ParseStatus(R"({"t":"status","state":"playing","volume":2.5})", &error);
 	Check(clamped.has_value() && clamped->volume == 1.0f, "status volume clamped to 1");
 	const auto defaultVolume = ParseStatus(R"({"t":"status","state":"stopped"})", &error);
 	Check(defaultVolume.has_value() && defaultVolume->volume == 0.5f, "status volume defaults to 50%");
+	const auto badMode = ParseStatus(R"({"t":"status","play_mode":"weird"})", &error);
+	Check(badMode.has_value() && badMode->playMode == "sequence", "invalid play mode falls back");
 	Check(defaults.volume == 0.5f, "config default volume is 50%");
 	Check(templateText.find("volume=0.5") != std::string::npos, "cfg template writes 50% default");
 	Check(!ParseStatus("not json", &error) && !error.empty(), "malformed status reports error");

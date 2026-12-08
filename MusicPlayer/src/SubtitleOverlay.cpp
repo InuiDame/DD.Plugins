@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace MusicPlayer::SubtitleOverlay
 {
@@ -30,6 +31,10 @@ namespace MusicPlayer::SubtitleOverlay
 		HWND                                 g_gameWindow = nullptr;
 		HFONT                                g_font = nullptr;
 		HBRUSH                               g_fill = nullptr;
+		COLORREF                             g_color = RGB(240, 232, 214);
+		COLORREF                             g_dim = RGB(120, 116, 108);
+		bool                                 g_karaoke = false;
+		float                                g_progress = 0.0f;
 
 		std::wstring Utf8ToWide(std::string_view a_text)
 		{
@@ -45,6 +50,61 @@ namespace MusicPlayer::SubtitleOverlay
 			::MultiByteToWideChar(CP_UTF8, 0, a_text.data(), static_cast<int>(a_text.size()),
 				result.data(), length);
 			return result;
+		}
+
+		COLORREF ParseColor(std::string_view a_hex, COLORREF a_fallback)
+		{
+			if (a_hex.size() != 6) {
+				return a_fallback;
+			}
+			unsigned int value = 0;
+			for (const char ch : a_hex) {
+				value <<= 4;
+				if (ch >= '0' && ch <= '9') { value += static_cast<unsigned>(ch - '0'); }
+				else if (ch >= 'a' && ch <= 'f') { value += static_cast<unsigned>(ch - 'a' + 10); }
+				else if (ch >= 'A' && ch <= 'F') { value += static_cast<unsigned>(ch - 'A' + 10); }
+				else { return a_fallback; }
+			}
+			return RGB(static_cast<int>((value >> 16) & 0xFF),
+				static_cast<int>((value >> 8) & 0xFF),
+				static_cast<int>(value & 0xFF));
+		}
+
+		// 卡拉OK：当前行按进度把「已唱」与「未唱」分成两段，分别用亮色/暗色绘制。
+		void DrawKaraokeLine(HDC a_dc, const RECT& a_row, const std::wstring& a_line,
+			float a_progress, COLORREF a_bright, COLORREF a_dim)
+		{
+			if (a_line.empty()) {
+				return;
+			}
+			SIZE total{};
+			::GetTextExtentPoint32W(a_dc, a_line.c_str(), static_cast<int>(a_line.size()), &total);
+			const int left = a_row.left + (a_row.right - a_row.left - total.cx) / 2;
+			const int height = a_row.bottom - a_row.top;
+			const int target = static_cast<int>(total.cx * (std::clamp)(a_progress, 0.0f, 1.0f));
+			int split = 0;
+			int width = 0;
+			for (int i = 0; i < static_cast<int>(a_line.size()); ++i) {
+				SIZE one{};
+				::GetTextExtentPoint32W(a_dc, &a_line[i], 1, &one);
+				if (width + one.cx > target) {
+					break;
+				}
+				width += one.cx;
+				++split;
+			}
+			if (split > 0) {
+				::SetTextColor(a_dc, a_bright);
+				RECT box{ left, a_row.top, left + width, a_row.bottom };
+				::DrawTextW(a_dc, a_line.c_str(), split, &box,
+					DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
+			}
+			if (split < static_cast<int>(a_line.size())) {
+				::SetTextColor(a_dc, a_dim);
+				RECT box{ left + width, a_row.top, a_row.right, a_row.bottom };
+				::DrawTextW(a_dc, a_line.c_str() + split, static_cast<int>(a_line.size()) - split, &box,
+					DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
+			}
 		}
 
 		struct WindowPick
@@ -142,17 +202,49 @@ namespace MusicPlayer::SubtitleOverlay
 					text = g_lyric;
 				}
 			}
+			COLORREF color = RGB(240, 232, 214);
+			bool karaoke = false;
+			float progress = 0.0f;
+			{
+				std::lock_guard<std::mutex> lock{ g_optionsLock };
+				color = g_color;
+				karaoke = g_karaoke;
+				progress = g_progress;
+			}
 			const auto wide = Utf8ToWide(text);
 			if (!wide.empty()) {
 				::SetBkMode(dc, TRANSPARENT);
-				::SetTextColor(dc, isError ? RGB(240, 150, 120) : RGB(240, 232, 214));
 				if (g_font) {
 					::SelectObject(dc, g_font);
 				}
 				RECT content = rect;
 				::InflateRect(&content, -18, -6);
-				::DrawTextW(dc, wide.c_str(), static_cast<int>(wide.size()), &content,
-					DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP | DT_END_ELLIPSIS);
+
+				// 第一行是原文，第二行是中文翻译；卡拉OK只作用于原文行。
+				std::vector<std::wstring> lines;
+				std::size_t start = 0;
+				while (true) {
+					const auto pos = wide.find(L'\n', start);
+					lines.push_back(wide.substr(start, pos == std::wstring::npos
+						? std::wstring::npos : pos - start));
+					if (pos == std::wstring::npos || lines.size() >= 2) {
+						break;
+					}
+					start = pos + 1;
+				}
+				const int totalHeight = content.bottom - content.top;
+				const int each = lines.size() >= 2 ? totalHeight / 2 : totalHeight;
+				for (std::size_t i = 0; i < lines.size(); ++i) {
+					RECT row{ content.left, content.top + static_cast<int>(i) * each,
+						content.right, content.top + static_cast<int>(i + 1) * each };
+					if (karaoke && !isError && i == 0) {
+						DrawKaraokeLine(dc, row, lines[0], progress, color, g_dim);
+					} else {
+						::SetTextColor(dc, isError ? RGB(240, 150, 120) : color);
+						::DrawTextW(dc, lines[i].c_str(), static_cast<int>(lines[i].size()), &row,
+							DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP | DT_END_ELLIPSIS);
+					}
+				}
 			}
 			::EndPaint(a_window, &paint);
 		}
@@ -255,6 +347,12 @@ namespace MusicPlayer::SubtitleOverlay
 	{
 		// 线程始终启动，设置面板才能即时开关字幕；enabled 只决定当前是否显示。
 		g_options = a_options;
+		{
+			std::lock_guard<std::mutex> lock{ g_optionsLock };
+			g_color = ParseColor(g_options.color, RGB(240, 232, 214));
+			g_karaoke = g_options.karaoke;
+			g_progress = 0.0f;
+		}
 		g_enabled.store(a_options.enabled);
 		g_stop.store(false);
 		try {
@@ -308,5 +406,23 @@ namespace MusicPlayer::SubtitleOverlay
 		}
 		std::lock_guard<std::mutex> lock{ g_optionsLock };
 		g_options.position = std::string{ a_position };
+	}
+
+	void SetColor(std::string_view a_hex)
+	{
+		std::lock_guard<std::mutex> lock{ g_optionsLock };
+		g_color = ParseColor(a_hex, RGB(240, 232, 214));
+	}
+
+	void SetKaraoke(bool a_enabled)
+	{
+		std::lock_guard<std::mutex> lock{ g_optionsLock };
+		g_karaoke = a_enabled;
+	}
+
+	void SetProgress(float a_progress)
+	{
+		std::lock_guard<std::mutex> lock{ g_optionsLock };
+		g_progress = (std::clamp)(a_progress, 0.0f, 1.0f);
 	}
 }

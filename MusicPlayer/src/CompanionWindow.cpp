@@ -72,6 +72,7 @@ namespace MusicPlayer::CompanionWindow
 		constexpr int kIdStatus = 116;
 		constexpr int kIdHide = 115;
 		constexpr int kIdVolumeBar = 125;
+		constexpr int kIdMode = 126;
 		// 设置层
 		constexpr int kIdSettingsButton = 130;
 		constexpr int kIdSetMute = 131;
@@ -85,6 +86,9 @@ namespace MusicPlayer::CompanionWindow
 		constexpr int kIdSetApple = 139;
 		constexpr int kIdSetLibrary = 140;
 		constexpr int kIdSaveSettings = 141;
+		constexpr int kIdSetTranslation = 142;
+		constexpr int kIdSetKaraoke = 143;
+		constexpr int kIdSetColor = 144;
 		// 账户层（可折叠）
 		constexpr int kIdAccounts = 121;
 		constexpr int kIdVip = 122;
@@ -108,6 +112,7 @@ namespace MusicPlayer::CompanionWindow
 		HWND                      g_hint = nullptr;
 		HWND                      g_volumeText = nullptr;
 		HWND                      g_volumeBar = nullptr;
+		HWND                      g_modeButton = nullptr;
 		HWND                      g_vipStatus = nullptr;
 		HWND                      g_accountsButton = nullptr;
 		HWND                      g_settingsButton = nullptr;
@@ -121,6 +126,9 @@ namespace MusicPlayer::CompanionWindow
 		HWND                      g_setApple = nullptr;
 		HWND                      g_positionCombo = nullptr;
 		HWND                      g_libraryEdit = nullptr;
+		HWND                      g_setTranslation = nullptr;
+		HWND                      g_setKaraoke = nullptr;
+		HWND                      g_setColorEdit = nullptr;
 		HWND                      g_loginStatus = nullptr;
 		HWND                      g_accountControls[6]{}; // 5 个账户按钮 + 登录状态
 		HWND                      g_settingsControls[16]{}; // 设置层控件（含静态说明）
@@ -621,6 +629,11 @@ namespace MusicPlayer::CompanionWindow
 			::SendMessageW(g_positionCombo, CB_SETCURSEL,
 				::SendMessageW(g_positionCombo, CB_FINDSTRINGEXACT, static_cast<WPARAM>(-1),
 					reinterpret_cast<LPARAM>(position.c_str())), 0);
+			::SendMessageW(g_setTranslation, BM_SETCHECK,
+				a_settings.value("lyric_translation", false) ? BST_CHECKED : BST_UNCHECKED, 0);
+			::SendMessageW(g_setKaraoke, BM_SETCHECK,
+				a_settings.value("lyric_karaoke", false) ? BST_CHECKED : BST_UNCHECKED, 0);
+			SetText(g_setColorEdit, a_settings.value("lyric_color", std::string{ "F0E8D6" }));
 			for (const auto& provider : a_providers) {
 				const auto name = provider.value("name", "");
 				HWND control = nullptr;
@@ -645,6 +658,9 @@ namespace MusicPlayer::CompanionWindow
 			query += "&show_panel_on_start=" + std::string{ flag(g_setPanel) };
 			query += "&auto_start_bridge=" + std::string{ flag(g_setAutoBridge) };
 			query += "&lyric_position=" + UrlEncode(position);
+			query += "&lyric_translation=" + std::string{ flag(g_setTranslation) };
+			query += "&lyric_karaoke=" + std::string{ flag(g_setKaraoke) };
+			query += "&lyric_color=" + UrlEncode(WideToUtf8(GetWindowTextUtf8(g_setColorEdit)));
 			query += "&netease.enabled=" + std::string{ flag(g_setNetease) };
 			query += "&qq.enabled=" + std::string{ flag(g_setQQ) };
 			query += "&spotify.enabled=" + std::string{ flag(g_setSpotify) };
@@ -660,6 +676,9 @@ namespace MusicPlayer::CompanionWindow
 					{ "show_panel_on_start", flag(g_setPanel) },
 					{ "auto_start_bridge", flag(g_setAutoBridge) },
 					{ "lyric_subtitle_position", position },
+					{ "lyric_translation", flag(g_setTranslation) },
+					{ "lyric_karaoke", flag(g_setKaraoke) },
+					{ "lyric_color", WideToUtf8(GetWindowTextUtf8(g_setColorEdit)) },
 					{ "volume", std::to_string(g_volume) },
 				};
 				::MusicPlayer::UpdateConfigFile(g_options.configPath, values);
@@ -716,6 +735,9 @@ namespace MusicPlayer::CompanionWindow
 				::SendMessageW(g_volumeBar, TBM_SETPOS, TRUE,
 					static_cast<LPARAM>(static_cast<int>(g_volume * 100.0f + 0.5f)));
 			}
+
+			const std::string mode = data.value("play_mode", "sequence");
+			SetText(g_modeButton, mode == "shuffle" ? "随机" : (mode == "loop" ? "循环" : "顺序"));
 
 			if (data.contains("settings") && data["settings"].is_object() && data.contains("providers")) {
 				SyncSettingsControls(data["settings"], data["providers"]);
@@ -834,6 +856,9 @@ namespace MusicPlayer::CompanionWindow
 			case kIdStop:
 				Post("stop", {});
 				break;
+			case kIdMode:
+				Post("mode", "value=cycle");
+				break;
 			case kIdFavorite:
 				Post("favorite", "value=" + UrlEncode(CurrentTrackId()));
 				break;
@@ -906,9 +931,10 @@ namespace MusicPlayer::CompanionWindow
 				AddButton(a_window, L"播放/暂停", kIdToggle, 100, 142, 100);
 				AddButton(a_window, L"下一首", kIdNext, 208, 142, 76);
 				AddButton(a_window, L"停止", kIdStop, 292, 142, 60);
-				AddButton(a_window, L"收藏曲目", kIdFavorite, 360, 142, 90);
-				g_settingsButton = AddButton2(a_window, L"设置 ▾", kIdSettingsButton, 458, 142, 82);
+				AddButton(a_window, L"收藏曲目", kIdFavorite, 360, 142, 76);
+				g_settingsButton = AddButton2(a_window, L"设置 ▾", kIdSettingsButton, 442, 142, 82);
 				::SendMessageW(g_settingsButton, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE);
+				g_modeButton = AddButton2(a_window, L"顺序", kIdMode, 530, 142, 74);
 
 				// 音量条：拖动即调音量并持久化，旁边保留 ± 微调与百分比读数。
 				::CreateWindowExW(0, L"STATIC", L"音量",
@@ -974,17 +1000,31 @@ namespace MusicPlayer::CompanionWindow
 					WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 90, kSettingsY + 76, 440, 26, a_window,
 					reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdSetLibrary)), instance, nullptr);
 				RememberSettingControl(g_libraryEdit);
-				const HWND saveButton = AddButton2(a_window, L"保存设置", kIdSaveSettings, 16, kSettingsY + 112, 100);
+
+				// 歌词显示设置：中文翻译、卡拉OK 渐变与歌词颜色。
+				g_setTranslation = AddSettingCheckbox(a_window, L"中文翻译", kIdSetTranslation, 16, kSettingsY + 110, 88);
+				g_setKaraoke = AddSettingCheckbox(a_window, L"卡拉OK", kIdSetKaraoke, 110, kSettingsY + 110, 88);
+				AddSettingStatic(a_window, L"歌词颜色", 0, 206, kSettingsY + 112, 58);
+				g_setColorEdit = ::CreateWindowExW(0, L"EDIT", L"F0E8D6",
+					WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 268, kSettingsY + 110, 84, 26, a_window,
+					reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdSetColor)), instance, nullptr);
+				RememberSettingControl(g_setColorEdit);
+				AddSettingStatic(a_window, L"6 位 RGB，如 F0E8D6", 0, 358, kSettingsY + 112, 220);
+				::SetWindowTheme(g_setColorEdit, L"DarkMode_Explorer", nullptr);
+				SetRounded(g_setColorEdit, 8);
+				::SendMessageW(g_setColorEdit, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE);
+
+				const HWND saveButton = AddButton2(a_window, L"保存设置", kIdSaveSettings, 16, kSettingsY + 146, 100);
 				RememberSettingControl(saveButton);
 				AddSettingStatic(a_window,
 					L"音量条调整后自动保存为默认音量；保存设置立即生效并写回 MusicPlayer.cfg。",
-					0, 130, kSettingsY + 112, 474, 24);
+					0, 130, kSettingsY + 146, 474, 24);
 				AddSettingStatic(a_window,
 					L"快捷键：Alt+M 显示/隐藏；Ctrl+Alt+Home 播放/暂停、End 停止、←/→ 切歌、↑/↓ 音量。",
-					0, 16, kSettingsY + 152, 588, 24);
+					0, 16, kSettingsY + 180, 588, 24);
 				AddSettingStatic(a_window,
-					L"歌词：网易云 / QQ 自动拉取 LRC 并跟随播放进度；无歌词或非会员曲目静默跳过。",
-					0, 16, kSettingsY + 184, 588, 24);
+					L"歌词：网易云 / QQ 自动拉取 LRC 与中文翻译；卡拉OK 按进度渐亮；无歌词静默跳过。",
+					0, 16, kSettingsY + 212, 588, 24);
 				for (const HWND control : g_settingsControls) {
 					if (control) {
 						::SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE);

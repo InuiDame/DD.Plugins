@@ -178,6 +178,10 @@ class OnlineProvider:
         """返回原始 LRC 文本；不支持的平台返回空串，由桥接降级为无歌词。"""
         return ""
 
+    def lyrics_both(self, track: dict[str, Any]) -> tuple[str, str]:
+        """返回 (原文 LRC, 中文翻译 LRC)；子类覆盖以一次请求同时取回两种歌词。"""
+        return "", ""
+
 
 class NeteaseProvider(OnlineProvider):
     name = "netease"
@@ -243,17 +247,22 @@ class NeteaseProvider(OnlineProvider):
         return self.cache.fetch(self.name, track["id"], url, self._get)
 
     def lyrics(self, track: dict[str, Any]) -> str:
+        return self.lyrics_both(track)[0]
+
+    def lyrics_both(self, track: dict[str, Any]) -> tuple[str, str]:
         headers = {"Referer": "https://music.163.com/"}
         cookie = self.credential().get("cookie", "")
         if cookie:
             headers["Cookie"] = cookie
         payload = self._post(
             "https://music.163.com/api/song/lyric",
-            {"id": str(track.get("id", "")), "lv": "1", "kv": "1", "tv": "-1", "csrf_token": ""},
+            {"id": str(track.get("id", "")), "lv": "1", "kv": "1", "tv": "1", "csrf_token": ""},
             headers,
         )
         data = parse_json(payload)
-        return str((data.get("lrc") or {}).get("lyric") or "")
+        original = str((data.get("lrc") or {}).get("lyric") or "")
+        translated = str((data.get("tlyric") or {}).get("lyric") or "")
+        return original, translated
 
 
 class QQProvider(OnlineProvider):
@@ -468,9 +477,12 @@ class QQProvider(OnlineProvider):
         return self.cache.fetch(self.name, mid, url, self._get)
 
     def lyrics(self, track: dict[str, Any]) -> str:
+        return self.lyrics_both(track)[0]
+
+    def lyrics_both(self, track: dict[str, Any]) -> tuple[str, str]:
         mid = str(track.get("id", ""))
         if not mid:
-            return ""
+            return "", ""
         query = urllib.parse.urlencode({
             "songmid": mid, "format": "json", "nobase64": "1", "g_tk": "5381",
             "loginUin": self.account_uin() or "0", "hostUin": "0", "platform": "yqq",
@@ -480,17 +492,21 @@ class QQProvider(OnlineProvider):
             "https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?" + query,
             self._headers(),
         ))
-        lyric = data.get("lyric") or ""
-        if not isinstance(lyric, str):
-            return ""
-        # 某些地区/网关会忽略 nobase64；碰到 base64 就解码一次。
-        if "[" not in lyric and re.fullmatch(r"[A-Za-z0-9+/=\s]+", lyric):
-            try:
-                import base64
-                lyric = base64.b64decode(lyric).decode("utf-8", "replace")
-            except Exception:  # noqa: BLE001
+
+        def decode(raw: Any) -> str:
+            text = raw if isinstance(raw, str) else ""
+            if not text:
                 return ""
-        return lyric
+            # 某些地区/网关会忽略 nobase64；碰到 base64 就解码一次。
+            if "[" not in text and re.fullmatch(r"[A-Za-z0-9+/=\s]+", text):
+                try:
+                    import base64
+                    return base64.b64decode(text).decode("utf-8", "replace")
+                except Exception:  # noqa: BLE001
+                    return ""
+            return text
+
+        return decode(data.get("lyric")), decode(data.get("trans"))
 
 
 class SpotifyProvider(OnlineProvider):

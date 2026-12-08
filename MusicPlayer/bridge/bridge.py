@@ -23,6 +23,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
+import re
 import shutil
 import socketserver
 import sys
@@ -182,6 +184,24 @@ def lyric_at(lines: list[tuple[int, str]], pos_ms: int) -> str:
     return found
 
 
+def lyric_progress_at(lines: list[tuple[int, str]], pos_ms: int) -> float:
+    """当前歌词行内的进度 0..1，供游戏侧卡拉OK渐变使用；前奏返回 0。"""
+    if not lines:
+        return 0.0
+    current = -1
+    for i, (stamp, _) in enumerate(lines):
+        if stamp > pos_ms:
+            break
+        current = i
+    if current < 0:
+        return 0.0
+    start = lines[current][0]
+    end = lines[current + 1][0] if current + 1 < len(lines) else start + 5000
+    if end <= start:
+        return 0.0
+    return max(0.0, min(1.0, (pos_ms - start) / float(end - start)))
+
+
 class Track(dict):
     @staticmethod
     def make(track_id: str, title: str, artist: str, source: str, path: str = "") -> "Track":
@@ -275,19 +295,27 @@ class MusicApp:
             self.volume = max(0.0, min(1.0, float(ui.get("default_volume", 0.5))))
         except (TypeError, ValueError):
             self.volume = 0.5
+        mode = ui.get("play_mode", "sequence")
         self.ui_settings: dict[str, Any] = {
             "mute_game_music": bool(ui.get("mute_game_music", True)),
             "lyric_subtitle": bool(ui.get("lyric_subtitle", True)),
             "lyric_position": "bottom" if ui.get("lyric_position") == "bottom" else "top",
             "show_panel_on_start": bool(ui.get("show_panel_on_start", True)),
             "auto_start_bridge": bool(ui.get("auto_start_bridge", True)),
+            "play_mode": mode if mode in ("sequence", "shuffle", "loop") else "sequence",
+            "lyric_translation": bool(ui.get("lyric_translation", False)),
+            "lyric_karaoke": bool(ui.get("lyric_karaoke", False)),
+            "lyric_color": str(ui.get("lyric_color", "F0E8D6")),
         }
         self.last_hint = ""
         self.hint_until = 0.0  # monotonic 截止时间；0 表示常驻提示
         self.error_until = 0.0  # 只有播放错误才进字幕层
         self.lyrics: list[tuple[int, str]] = []
+        self.lyrics_translated: list[tuple[int, str]] = []
         self.lyric_line = ""
+        self.lyric_progress = 0.0
         self.pos_ms = 0
+        self.play_mode = self.ui_settings["play_mode"]
 
         self._conn_lock = threading.Lock()
         self._conn: socket.socket | None = None
@@ -307,10 +335,16 @@ class MusicApp:
         ui = self.settings.get("ui") or {}
         current = getattr(self, "ui_settings", {})
         for key, default in (("mute_game_music", True), ("lyric_subtitle", True),
-                             ("show_panel_on_start", True), ("auto_start_bridge", True)):
+                             ("show_panel_on_start", True), ("auto_start_bridge", True),
+                             ("lyric_translation", False), ("lyric_karaoke", False)):
             current[key] = bool(ui.get(key, default))
         current["lyric_position"] = "bottom" if ui.get("lyric_position") == "bottom" else "top"
+        mode = ui.get("play_mode", "sequence")
+        current["play_mode"] = mode if mode in ("sequence", "shuffle", "loop") else "sequence"
+        current["lyric_color"] = str(ui.get("lyric_color", "F0E8D6"))
         self.ui_settings = current
+        self.play_mode = current["play_mode"]
+        self.update_lyric()  # 翻译/卡拉OK 开关保存后立即生效
 
     # ---------- 提示与歌词 ----------
     def set_hint(self, text: str, ttl: float = 0.0, panel_only: bool = False) -> None:
@@ -345,7 +379,9 @@ class MusicApp:
     def load_lyrics(self, track: Track | None) -> None:
         # 单测会用 object.__new__ 构造对象，属性用 getattr 兜底。
         self.lyrics = []
+        self.lyrics_translated = []
         self.lyric_line = ""
+        self.lyric_progress = 0.0
         self.pos_ms = 0
         if not track:
             return
@@ -356,32 +392,56 @@ class MusicApp:
         lyric_dir = CACHE_PATH / "lyrics"
         safe_id = "".join(ch for ch in f"{source}-{track.get('id', '')}" if ch.isalnum() or ch in "-_")
         cache_file = lyric_dir / f"{safe_id}.lrc"
+        trans_file = lyric_dir / f"{safe_id}.trans.lrc"
         raw = ""
-        if cache_file.is_file():
-            try:
-                raw = cache_file.read_text(encoding="utf-8")
-            except OSError:
-                raw = ""
+        translated = ""
+        for path, target in ((cache_file, "raw"), (trans_file, "trans")):
+            if path.is_file():
+                try:
+                    value = path.read_text(encoding="utf-8")
+                except OSError:
+                    value = ""
+                if target == "raw":
+                    raw = value
+                else:
+                    translated = value
         if not raw:
             try:
-                raw = provider.lyrics(track) if hasattr(provider, "lyrics") else ""
+                if hasattr(provider, "lyrics_both"):
+                    raw, translated = provider.lyrics_both(track)
+                else:
+                    raw = provider.lyrics(track) if hasattr(provider, "lyrics") else ""
+                    translated = ""
             except Exception as exc:  # noqa: BLE001
                 log(f"lyrics unavailable for {track.get('title', '')}: {type(exc).__name__}: {exc}")
-                raw = ""
+                raw, translated = "", ""
             if raw:
                 try:
                     lyric_dir.mkdir(parents=True, exist_ok=True)
                     cache_file.write_text(raw, encoding="utf-8")
+                    if translated:
+                        trans_file.write_text(translated, encoding="utf-8")
                 except OSError:
                     pass
         self.lyrics = parse_lrc(raw)
+        self.lyrics_translated = parse_lrc(translated)
         self.update_lyric()
 
     def update_lyric(self) -> None:
         lines = getattr(self, "lyrics", [])
-        line = lyric_at(lines, getattr(self, "pos_ms", 0))
-        if line != getattr(self, "lyric_line", ""):
+        pos = getattr(self, "pos_ms", 0)
+        line = lyric_at(lines, pos)
+        progress = lyric_progress_at(lines, pos)
+        ui = getattr(self, "ui_settings", {}) or {}
+        translated = getattr(self, "lyrics_translated", [])
+        if ui.get("lyric_translation") and translated:
+            translation = lyric_at(translated, pos)
+            if translation and translation != line:
+                line = (line + "\n" + translation) if line else translation
+        if (line != getattr(self, "lyric_line", "") or
+                abs(progress - getattr(self, "lyric_progress", 0.0)) >= 0.02):
             self.lyric_line = line
+            self.lyric_progress = progress
             self.push_status()
 
     # ---------- 与游戏插件通信 ----------
@@ -419,6 +479,8 @@ class MusicApp:
             "hint": self.current_hint(),
             "error": self.current_error(),
             "lyric": getattr(self, "lyric_line", ""),
+            "lyric_progress": getattr(self, "lyric_progress", 0.0),
+            "play_mode": getattr(self, "play_mode", "sequence"),
             "settings": dict(getattr(self, "ui_settings", {})),
         }
         line = (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
@@ -463,6 +525,8 @@ class MusicApp:
                 delta = 0.0
             self.set_volume(self.volume + delta)
             self.push_status()
+        elif command == "mode":
+            self.set_play_mode(message.get("arg", "cycle"))
         elif command == "pos":
             # 本地 FMOD 的实时播放位置，用来推进歌词。
             try:
@@ -539,6 +603,31 @@ class MusicApp:
     def prev_track(self) -> None:
         self._step(-1)
 
+    def set_play_mode(self, value: str) -> None:
+        """顺序 / 随机 / 循环；cycle 按固定顺序轮换并持久化。"""
+        modes = ("sequence", "shuffle", "loop")
+        labels = {"sequence": "顺序播放", "shuffle": "随机播放", "loop": "循环播放"}
+        current = getattr(self, "play_mode", "sequence")
+        if value == "cycle":
+            value = modes[(modes.index(current) + 1) % len(modes)] if current in modes else modes[0]
+        if value not in modes:
+            return
+        self.play_mode = value
+        ui = getattr(self, "ui_settings", {})
+        ui["play_mode"] = value
+        self.ui_settings = ui
+        try:
+            saved = load_json(SETTINGS_PATH, {})
+            saved.setdefault("ui", {})["play_mode"] = value
+            save_json(SETTINGS_PATH, saved)
+            self.settings = saved
+            for provider in self.providers.values():
+                provider.settings = saved
+        except Exception as exc:  # noqa: BLE001
+            log(f"cannot persist play mode: {exc}")
+        self.set_hint(f"播放模式：{labels[value]}", 3.0, panel_only=True)
+        self.push_status()
+
     def _step(self, direction: int) -> None:
         if not self.tracks:
             return
@@ -549,7 +638,21 @@ class MusicApp:
             self.push_status()
             return
         index = next((i for i, t in enumerate(playable) if self.current and t["id"] == self.current["id"]), -1)
-        index = (index + direction) % len(playable)
+        mode = getattr(self, "play_mode", "sequence")
+        if mode == "shuffle" and direction > 0:
+            # 随机模式：下一首从其余曲目里挑，避免原地不动。
+            choices = [i for i in range(len(playable)) if i != index]
+            index = random.choice(choices) if choices else 0
+        elif mode == "loop":
+            index = (index + direction) % len(playable)
+        else:
+            # 顺序模式：到头/到尾就停住，和循环模式区分开。
+            target = max(0, min(len(playable) - 1, index + direction))
+            if target == index:
+                self.set_hint("已到列表末尾" if direction > 0 else "已到列表开头", 3.0, panel_only=True)
+                self.push_status()
+                return
+            index = target
         self.play_track(playable[index])
 
     def set_volume(self, value: float, persist: bool = True) -> None:
@@ -631,6 +734,8 @@ class MusicApp:
             "hint": self.current_hint(),
             "error": self.current_error(),
             "lyric": getattr(self, "lyric_line", ""),
+            "lyric_progress": getattr(self, "lyric_progress", 0.0),
+            "play_mode": getattr(self, "play_mode", "sequence"),
             "pos_ms": getattr(self, "pos_ms", 0),
             "settings": dict(getattr(self, "ui_settings", {})),
             "library_path": getattr(self, "settings", {}).get("library_path", ""),
@@ -711,6 +816,8 @@ class MusicApp:
             except (TypeError, ValueError):
                 pass
             self.push_status()
+        elif action == "mode":
+            self.set_play_mode(query.get("value", ["cycle"])[0])
         elif action == "save_settings":
             self._save_settings(query)
         elif action == "settings":
@@ -759,7 +866,7 @@ class MusicApp:
         allowed = {
             "mute_game_music", "lyric_subtitle", "show_panel_on_start", "auto_start_bridge",
             "lyric_position", "netease.enabled", "qq.enabled", "spotify.enabled", "apple.enabled",
-            "volume", "library_path",
+            "volume", "library_path", "play_mode", "lyric_translation", "lyric_karaoke", "lyric_color",
         }
         current = load_json(SETTINGS_PATH, {"providers": {}})
         ui = current.setdefault("ui", {})
@@ -770,6 +877,11 @@ class MusicApp:
             text = values[0].strip()
             if key == "lyric_position":
                 ui[key] = "bottom" if text == "bottom" else "top"
+            elif key == "play_mode":
+                ui[key] = text if text in ("sequence", "shuffle", "loop") else "sequence"
+                self.play_mode = ui[key]
+            elif key == "lyric_color":
+                ui[key] = text.upper() if re.fullmatch(r"[0-9A-Fa-f]{6}", text) else "F0E8D6"
             elif key == "library_path":
                 current["library_path"] = text
             elif key == "volume":
@@ -864,6 +976,7 @@ PAGE = """<!doctype html>
  <button onclick="act('next')">下一首</button>
  <button onclick="act('stop')">停止</button>
  <button onclick="act('favorite')">收藏/取消</button>
+ <button id="modeBtn" onclick="act('mode',{value:'cycle'})">顺序</button>
  <label>音量 <input id="vol" type="range" min="0" max="1" step="0.05" onchange="setVolume(this.value)"></label>
 </div>
 <div id="list"></div>
@@ -887,6 +1000,9 @@ PAGE = """<!doctype html>
   <label>字幕位置</label><select id="ui.lyric_position"><option value="top">屏幕上方</option><option value="bottom">屏幕下方</option></select>
   <label>随游戏显示面板</label><div><input type="checkbox" id="ui.show_panel_on_start"> 启动游戏时显示</div>
   <label>随游戏启动桥接</label><div><input type="checkbox" id="ui.auto_start_bridge"> 关闭后需手动运行 bridge.py</div>
+  <label>中文翻译</label><div><input type="checkbox" id="ui.lyric_translation"> 在原文下方显示中文翻译</div>
+  <label>卡拉OK</label><div><input type="checkbox" id="ui.lyric_karaoke"> 当前歌词按播放进度渐亮</div>
+  <label>歌词颜色</label><input id="ui.lyric_color" placeholder="F0E8D6">
  </div>
  <div class="row" style="margin-top:10px"><button onclick="saveUiSettings()">保存播放器设置</button><span class="hint">默认音量当前为 <span id="ui_default_vol"></span>，用上方音量条调整即自动保存。</span></div>
 </details>
@@ -901,8 +1017,9 @@ function act(a,extra){
 function setVolume(v){fetch('/api/volume?value='+encodeURIComponent(v),{method:'POST'}).then(refresh)}
 function saveUiSettings(){
   const q=new URLSearchParams();
-  ['mute_game_music','lyric_subtitle','show_panel_on_start','auto_start_bridge'].forEach(k=>q.set(k,document.getElementById('ui.'+k).checked?'1':'0'));
+  ['mute_game_music','lyric_subtitle','show_panel_on_start','auto_start_bridge','lyric_translation','lyric_karaoke'].forEach(k=>q.set(k,document.getElementById('ui.'+k).checked?'1':'0'));
   q.set('lyric_position',document.getElementById('ui.lyric_position').value);
+  q.set('lyric_color',document.getElementById('ui.lyric_color').value||'F0E8D6');
   fetch('/api/settings?'+q.toString(),{method:'POST'}).then(refresh);
 }
 function saveSettings(){
@@ -920,10 +1037,12 @@ function refresh(){fetch('/api/status').then(r=>r.json()).then(s=>{
   sel.value=s.current_source;
   document.getElementById('vol').value=s.volume;
   const ui=s.settings||{};
-  for(const k of ['mute_game_music','lyric_subtitle','show_panel_on_start','auto_start_bridge']){
+  for(const k of ['mute_game_music','lyric_subtitle','show_panel_on_start','auto_start_bridge','lyric_translation','lyric_karaoke']){
     const el=document.getElementById('ui.'+k); if(el) el.checked=!!ui[k];
   }
   if(document.getElementById('ui.lyric_position')) document.getElementById('ui.lyric_position').value=ui.lyric_position||'top';
+  if(document.getElementById('ui.lyric_color')) document.getElementById('ui.lyric_color').value=ui.lyric_color||'F0E8D6';
+  if(document.getElementById('modeBtn')) document.getElementById('modeBtn').textContent=({sequence:'顺序',shuffle:'随机',loop:'循环'})[s.play_mode]||'顺序';
   document.getElementById('ui_default_vol').textContent=Math.round(s.volume*100)+'%';
   let loginText=(s.logins||[]).map(l=>l.label+': '+l.message).filter(x=>!x.endsWith(': ')).join(' | ');
   if(s.spotify) loginText+=(loginText?' | ':'')+'Spotify: '+(s.spotify.token?'已授权':(s.spotify.client_configured?'待授权':'需 client_id'));
@@ -943,7 +1062,7 @@ function refresh(){fetch('/api/status').then(r=>r.json()).then(s=>{
   const state={playing:'播放中',paused:'已暂停',stopped:'未播放'}[s.state];
   document.getElementById('status').innerHTML=
     '<b>'+state+'</b> '+s.title+' — '+s.artist+
-    (s.lyric?'<div>'+s.lyric+'</div>':'')+
+    (s.lyric?'<div style="white-space:pre-line">'+s.lyric+'</div>':'')+
     (s.error?'<div class="hint">'+s.error+'</div>':(s.hint?'<div class="hint">'+s.hint+'</div>':''));
 });}
 refresh();setInterval(refresh,1500);

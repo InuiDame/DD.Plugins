@@ -14,8 +14,8 @@ namespace MusicPlayer::Protocol
 
 	namespace
 	{
-		constexpr std::array<std::string_view, 8> kCommandNames{
-			"hello", "toggle", "next", "prev", "pause", "stop", "volume", "pos"
+		constexpr std::array<std::string_view, 9> kCommandNames{
+			"hello", "toggle", "next", "prev", "pause", "stop", "volume", "pos", "mode"
 		};
 	}
 
@@ -66,10 +66,14 @@ namespace MusicPlayer::Protocol
 		message["hint"] = a_status.hint;
 		message["error"] = a_status.error;
 		message["lyric"] = a_status.lyric;
+		message["lyric_progress"] = a_status.lyricProgress;
+		message["play_mode"] = a_status.playMode;
 		message["settings"] = {
 			{ "mute_game_music", a_status.muteGameMusic },
 			{ "lyric_subtitle", a_status.lyricSubtitle },
 			{ "lyric_position", a_status.lyricPosition },
+			{ "lyric_color", a_status.lyricColor },
+			{ "lyric_karaoke", a_status.lyricKaraoke },
 		};
 		return message.dump();
 	}
@@ -108,11 +112,19 @@ namespace MusicPlayer::Protocol
 			status.hint = message.value("hint", std::string{});
 			status.error = message.value("error", std::string{});
 			status.lyric = message.value("lyric", std::string{});
+			if (message.contains("lyric_progress") && message["lyric_progress"].is_number()) {
+				const double raw = message["lyric_progress"].get<double>();
+				status.lyricProgress = static_cast<float>((std::max)(0.0, (std::min)(1.0, raw)));
+			}
+			const auto mode = message.value("play_mode", std::string{ "sequence" });
+			status.playMode = (mode == "shuffle" || mode == "loop") ? mode : std::string{ "sequence" };
 			if (message.contains("settings") && message["settings"].is_object()) {
 				const auto& settings = message["settings"];
 				status.muteGameMusic = settings.value("mute_game_music", true);
 				status.lyricSubtitle = settings.value("lyric_subtitle", true);
 				status.lyricPosition = settings.value("lyric_position", std::string{ "top" });
+				status.lyricKaraoke = settings.value("lyric_karaoke", false);
+				status.lyricColor = settings.value("lyric_color", std::string{ "F0E8D6" });
 			}
 			return status;
 		} catch (const std::exception& e) {

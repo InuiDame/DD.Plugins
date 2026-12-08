@@ -333,6 +333,8 @@ def main() -> None:
     check(len(lines) == 3 and lines[0][0] == 500, "parse_lrc sorts stamps and skips metadata")
     check(B.lyric_at(lines, 0) == "" and B.lyric_at(lines, 600) == "前奏后"
           and B.lyric_at(lines, 62000) == "第二行", "lyric_at selects current line")
+    check(0.0 < B.lyric_progress_at(lines, 750) < 1.0 and B.lyric_progress_at(lines, 0) == 0.0,
+          "lyric_progress_at returns progress within current line")
     app4.set_hint("播放失败", B.ERROR_HINT_TTL_SEC)
     check(app4.current_hint() == "播放失败", "error hint visible immediately")
     app4.hint_until = time.monotonic() - 1
@@ -341,6 +343,17 @@ def main() -> None:
     app4.lyrics = lines; app4.pos_ms = 1000; app4.lyric_line = "前奏后"
     snap5 = app4.snapshot()
     check(snap5["lyric"] == "前奏后" and snap5["pos_ms"] == 1000, "snapshot exposes lyric line and position")
+    app4.lyrics_translated = B.parse_lrc("[00:00.50]前奏后译\n[01:02]第二行译\n")
+    app4.ui_settings = dict(getattr(app4, "ui_settings", {}) or {}, lyric_translation=True)
+    app4.pos_ms = 600
+    app4.lyric_line = ""
+    app4.update_lyric()
+    check("\n" in app4.lyric_line and "前奏后译" in app4.lyric_line,
+          "translation line appended below original when enabled")
+    app4.ui_settings["lyric_translation"] = False
+    app4.lyric_line = ""
+    app4.update_lyric()
+    check("\n" not in app4.lyric_line, "translation hidden when disabled")
 
     # ---- 常驻信息提示不再冒充播放错误盖住歌词 ----
     app4.set_hint("已读取 QQ 账号「我喜欢」3496/3524 首")
@@ -382,6 +395,45 @@ def main() -> None:
         snap8 = app4.snapshot()
         check(snap8["settings"]["lyric_subtitle"] is False and snap8["settings"]["lyric_position"] == "bottom",
               "snapshot exposes UI settings for live plugin apply")
+        app4.handle_action("settings", {
+            "lyric_translation": ["1"], "lyric_karaoke": ["1"],
+            "lyric_color": ["FFD700"], "play_mode": ["loop"],
+        })
+        saved = json.loads(temp_settings.read_text(encoding="utf-8"))
+        check(saved["ui"]["lyric_translation"] is True and saved["ui"]["lyric_karaoke"] is True
+              and saved["ui"]["lyric_color"] == "FFD700" and saved["ui"]["play_mode"] == "loop",
+              "lyric display and play mode settings persist")
+
+        # ---- 播放模式：顺序停在末尾 / 循环回绕 / 随机选不同曲目 ----
+        step_app = object.__new__(B.MusicApp)
+        step_app.tracks = [B.Track.make(f"id{i}", f"t{i}", "A", "local") for i in range(3)]
+        step_app.current = step_app.tracks[0]
+        step_app.play_mode = "sequence"
+        step_app.ui_settings = {}
+        step_app.providers = {}
+        step_app.settings = {"ui": {}}
+        step_app._is_vip_locked = lambda t: False
+        picked: list[str] = []
+        step_app.play_track = lambda t, explicit=False: picked.append(t["id"])  # type: ignore[assignment]
+        step_app.set_hint = lambda *a, **k: None
+        step_app.push_status = lambda: None
+        step_app._step(1)
+        check(picked == ["id1"], "sequence mode advances to next")
+        step_app.current = step_app.tracks[2]
+        picked.clear()
+        step_app._step(1)
+        check(not picked, "sequence mode stops at end of list")
+        step_app.play_mode = "loop"
+        step_app._step(1)
+        check(picked == ["id0"], "loop mode wraps to first")
+        picked.clear()
+        step_app.play_mode = "shuffle"
+        step_app._step(1)
+        check(bool(picked) and picked[0] != "id0", "shuffle mode picks a different track")
+        step_app.set_play_mode("cycle")
+        check(step_app.play_mode == "loop" and
+              json.loads(temp_settings.read_text(encoding="utf-8"))["ui"]["play_mode"] == "loop",
+              "play mode cycle persists")
     finally:
         B.SETTINGS_PATH = original_settings_path
 

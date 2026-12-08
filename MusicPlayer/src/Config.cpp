@@ -107,6 +107,30 @@ namespace MusicPlayer
 				} else {
 					ok = false;
 				}
+			} else if (key == "lyric_color") {
+				const auto v = Trim(val);
+				bool valid = v.size() == 6;
+				for (const char ch : v) {
+					const bool hex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') ||
+						(ch >= 'A' && ch <= 'F');
+					if (!hex) { valid = false; break; }
+				}
+				if (valid) {
+					result.lyricColor = std::string{ v };
+				} else {
+					ok = false;
+				}
+			} else if (key == "lyric_karaoke") {
+				ok = ParseBool(val, result.lyricKaraoke);
+			} else if (key == "lyric_translation") {
+				ok = ParseBool(val, result.lyricTranslation);
+			} else if (key == "play_mode") {
+				const auto v = Trim(val);
+				if (v == "sequence" || v == "shuffle" || v == "loop") {
+					result.playMode = std::string{ v };
+				} else {
+					ok = false;
+				}
 			} else if (key == "music_bus_paths") {
 				if (val.empty()) {
 					ok = false;
@@ -189,6 +213,14 @@ lyric_subtitle=1
 
 # 歌词字幕位置：top = 屏幕上方，bottom = 屏幕下方
 lyric_subtitle_position=top
+
+# 歌词颜色（6 位 RGB，如 F0E8D6）；卡拉OK = 当前行按进度渐亮；翻译 = 显示中文翻译行
+lyric_color=F0E8D6
+lyric_karaoke=0
+lyric_translation=0
+
+# 播放模式：sequence 顺序 / shuffle 随机 / loop 循环
+play_mode=sequence
 )";
 	}
 
