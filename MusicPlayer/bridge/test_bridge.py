@@ -491,6 +491,62 @@ def main() -> None:
           "cached original only still fetches and merges translation when enabled")
 
     check(B.ERROR_HINT_TTL_SEC <= 8.0, "play error TTL shortened and confined to panel")
+
+    # ---- 本地播放时钟：FMOD 位置恒 0 时仍能推进歌词进度 ----
+    clock_app = object.__new__(B.MusicApp)
+    clock_app._posLock = __import__("threading").Lock()
+    clock_app._clockStart = 0.0
+    clock_app._clockBasePos = 0
+    clock_app._clockRunning = False
+    check(clock_app.clock_position_ms() == 0, "clock idle returns zero")
+    clock_app.start_clock(1000)
+    import time as _t
+    _t.sleep(0.03)
+    pos = clock_app.clock_position_ms()
+    check(pos >= 1000, "local clock advances from base position")
+    clock_app.pause_clock()
+    paused = clock_app.clock_position_ms()
+    _t.sleep(0.02)
+    check(clock_app.clock_position_ms() == paused, "paused clock freezes position")
+    clock_app.stop_clock()
+    check(clock_app.clock_position_ms() == 0, "stopped clock resets position")
+
+    # ---- 翻译关闭时重载：译文行被去掉，原文保留 ----
+    tr_app = object.__new__(B.MusicApp)
+    tr_app.lyrics = [(0, "原文A"), (1000, "原文B")]
+    tr_app.lyrics_translated = [(0, "译文A"), (1000, "译文B")]
+    tr_app.lyric_line = "原文B\n译文B"
+    tr_app.lyric_progress = 0.0
+    tr_app.pos_ms = 1200
+    tr_app.ui_settings = {"lyric_translation": False}
+    tr_app.settings = {}
+    tr_app.current = None
+    tr_app.push_status = lambda: None
+    tr_app._posLock = __import__("threading").Lock()
+    tr_app._clockStart = 0.0
+    tr_app._clockRunning = False
+    tr_app.update_lyric()
+    check(tr_app.lyric_line == "原文B", "translation off drops translated line but keeps original")
+
+    # ---- QQ 多 CDN host：首个 host 失败时备用 host 成功 ----
+    hosts = ["https://bad.qqmusic.qq.com/", "https://good.qqmusic.qq.com/"]
+    def multi_get(url, headers=None, timeout=10):
+        if "bad.qqmusic" in url:
+            raise OSError("blocked host")
+        return b"x" * 2048
+    def vkey_multi(url, headers=None, timeout=10):
+        return json.dumps({"req": {"code": 0, "data": {
+            "sip": hosts, "midurlinfo": [{"purl": "M500MIDZ.mp3?vkey=VK"}],
+        }}}).encode()
+    qm2 = P.QQProvider({"providers": {"qq": {"enabled": True, "cookie": "uin=928231678"}}}, set(), cache,
+                       vkey_multi, multi_get)
+    cands = qm2._vkey_candidates("MIDZ")
+    check(len(cands) == 2 and all("M500MIDZ.mp3?vkey=VK" in u for u in cands),
+          "qq vkey expands all CDN hosts with signed purl")
+    replaced = qm2._replace_host(cands[0], cands[1])
+    check("good.qqmusic" in replaced and "vkey=VK" in replaced,
+          "host fallback keeps purl signature query")
+
     B.CACHE_PATH = original_cache_path
 
     print("== ALL PASS ==" if not FAILURES else f"{len(FAILURES)} FAILURES")

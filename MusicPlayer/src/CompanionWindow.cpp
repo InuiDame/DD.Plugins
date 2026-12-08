@@ -1072,13 +1072,16 @@ namespace MusicPlayer::CompanionWindow
 			case WM_HSCROLL: {
 				if (reinterpret_cast<HWND>(a_lparam) == g_volumeBar) {
 					const WPARAM code = LOWORD(a_wparam);
-					if (code == SB_THUMBTRACK || code == SB_THUMBPOSITION) {
+					// 拖动（THUMB*）与点击轨道（PAGE*/LINE*）都从 TBM_GETPOS 读实际位置，
+					// 保证「直接点过去」也能生效；只有 ENDSCROLL 才结束拖动状态。
+					if (code != SB_ENDSCROLL) {
 						g_volumeDragging = true;
-						const int percent = static_cast<int>(HIWORD(a_wparam));
+						const int percent = static_cast<int>(
+							::SendMessageW(g_volumeBar, TBM_GETPOS, 0, 0));
 						g_volume = static_cast<float>(percent) / 100.0f;
 						UpdateVolumeLabel(g_volume);
 						Post("volume", "value=" + std::to_string(g_volume));
-					} else if (code == SB_ENDSCROLL) {
+					} else {
 						g_volumeDragging = false;
 					}
 				}

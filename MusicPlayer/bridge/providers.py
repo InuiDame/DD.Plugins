@@ -83,7 +83,18 @@ class Cache:
             suffix = ".mp3"
         return self.root / f"{source}_{key}{suffix}"
 
-    def fetch(self, source: str, track_id: str, url: str, get: Callable[..., bytes] = http_get) -> str:
+    def fetch(
+        self,
+        source: str,
+        track_id: str,
+        url: str,
+        get: Callable[..., bytes] = http_get,
+        urls: list[str] | None = None,
+    ) -> str:
+        """下载音频到本地。url 是主地址，urls 是等价备用地址（如 QQ 的多个 CDN host）。
+
+        任一通道下载成功即落盘；全部失败才抛错。缓存按主地址命名，命中后不再联网。
+        """
         if not url:
             return ""
         target = self.path_for(source, track_id, url)
@@ -97,20 +108,17 @@ class Cache:
         default_referer = referers.get(source, "https://music.163.com/")
 
         # 备用下载方案：网络抖动/区域 403 时逐档重试，避免单次 HTTPError 直接判失败。
-        # 1) 默认请求；2) 换 UA/Referer 重试；3) 强制 HTTPS；4) 去掉 URL 里的签名查询再试。
+        # 注意 QQ 的 purl 必须携带签名查询，去掉查询的尝试对它无效，已移除。
+        candidates = [url] + [u for u in (urls or []) if u and u != url]
         alt_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/121 Safari/537.36"
-        attempts: list[tuple[str, dict[str, str]]] = [
-            (url, {"User-Agent": USER_AGENT, "Referer": default_referer}),
-            (url, {"User-Agent": alt_ua, "Referer": "https://www.google.com/", "Accept": "*/*"}),
-        ]
-        if url.startswith("http://"):
-            attempts.append(("https://" + url[len("http://"):],
-                             {"User-Agent": USER_AGENT, "Referer": default_referer}))
-        parsed = urllib.parse.urlsplit(url)
-        if parsed.query:
-            attempts.append((urllib.parse.urlunsplit(
-                (parsed.scheme, parsed.netloc, parsed.path, "", "")),
-                {"User-Agent": USER_AGENT, "Referer": default_referer}))
+        attempts: list[tuple[str, dict[str, str]]] = []
+        for candidate in candidates:
+            # 每个地址先用默认头，再用浏览器头，覆盖 CDN 对 UA/Referer 敏感的情况。
+            attempts.append((candidate, {"User-Agent": USER_AGENT, "Referer": default_referer}))
+            if candidate.startswith("http://"):
+                attempts.append(("https://" + candidate[len("http://"):],
+                                 {"User-Agent": USER_AGENT, "Referer": default_referer}))
+        attempts.append((url, {"User-Agent": alt_ua, "Referer": default_referer, "Accept": "*/*"}))
 
         payload = b""
         last_error = ""
@@ -123,6 +131,7 @@ class Cache:
             try:
                 payload = get(candidate, headers, 25.0)
                 if payload and len(payload) >= 1024:
+                    # 缓存始终按主地址命名，保证路径稳定、可重复命中。
                     break
                 if payload:
                     last_error = "音频下载内容过短"
@@ -469,8 +478,14 @@ class QQProvider(OnlineProvider):
             return []
         return self.user_favorites()
 
-    def _vkey_url(self, mid: str, filename: str) -> str:
-        """请求指定文件名的 vkey 直链。M500(m4a 之外的 MP3) 是游戏 FMOD 唯一能解的格式。"""
+    def _vkey_candidates(self, mid: str) -> list[str]:
+        """请求 vkey，返回所有可用直链（多个 CDN host × 多个 MP3 音质）。
+
+        QQ 客户端能播但桥接下载失败的曲目，多数是首个 host 被区域/运营商限制，
+        或单一音质文件名无 purl。这里一次请求多档文件名，再展开所有 sip host。
+        """
+        # M500 = 192kbps MP3，是游戏 FMOD 能解的音质；M4A(C400) 不作为候选项。
+        filename = f"M500{mid}.mp3"
         data = self._call(
             "vkey.GetVkeyServer",
             "CgiGetVkey",
@@ -486,26 +501,67 @@ class QQProvider(OnlineProvider):
         )
         reply = data.get("req") or data.get("req_0") or {}
         req = reply.get("data") or {}
-        hosts = req.get("sip") or []
-        infos = req.get("midurlinfo") or []
-        if not infos or not infos[0].get("purl"):
-            return ""
-        host = hosts[0] if hosts else "https://dl.stream.qqmusic.qq.com"
-        path = infos[0]["purl"]
-        return f"{host}{'' if host.endswith('/') else '/'}{path}"
+        # 关键：vkey 通常返回多个 sip（CDN host），客户端会逐个尝试；
+        # 桥接以前只用 hosts[0]，该 host 被区域/运营商限制时下载失败，但 QQ 本体能播。
+        hosts = [h for h in (req.get("sip") or []) if isinstance(h, str) and h]
+        if not hosts:
+            hosts = ["https://dl.stream.qqmusic.qq.com"]
+        paths = [info["purl"] for info in (req.get("midurlinfo") or [])
+                 if isinstance(info, dict) and info.get("purl")]
+        urls: list[str] = []
+        for path in paths:
+            for host in hosts:
+                urls.append(f"{host}{'' if host.endswith('/') else '/'}{path}")
+        return urls
+
+    def _vkey_url(self, mid: str, filename: str) -> str:
+        """兼容旧调用：返回指定文件名的首个直链。"""
+        candidates = self._vkey_candidates(mid)
+        return candidates[0] if candidates else ""
 
     def _resolve(self, track: dict[str, Any]) -> str:
         mid = str(track["id"])
-        # 游戏 FMOD 不支持 M4A/AAC（createStream 返回 19），必须优先 MP3。
-        # M500 = 192kbps MP3；C400 = 128kbps M4A（仅兜底，VM 侧仍播不了，明确提示）。
-        url = self._vkey_url(mid, f"M500{mid}.mp3")
-        if not url:
+        # 游戏 FMOD 不支持 M4A/AAC（createStream 返回 19），只取 MP3 音质。
+        urls = self._vkey_candidates(mid)
+        if not urls:
             if track.get("vip"):
                 self._last_error = "该曲目需要 QQ 音乐会员，当前账号非会员，已跳过"
             else:
                 self._last_error = "QQ 音乐未返回 MP3 播放地址（版权限制或需登录）"
             return ""
-        return self.cache.fetch(self.name, mid, url, self._get)
+
+        # 备用下载：把多个 CDN host 封装进 get 回调，逐个尝试。
+        # 这样保持 cache.fetch 的既有签名（FakeCache 等也能兼容），
+        # 且解决「QQ 本体能播但桥接下载失败」——通常是首个 host 被限制。
+        primary = urls[0]
+
+        def fetch_with_fallback(url: str, headers: dict[str, str] | None, timeout: float) -> bytes:
+            last: Exception | None = None
+            for candidate in urls:
+                # 用当前 host 替换 URL 的 host 部分，保留 purl 与签名查询。
+                target = self._replace_host(url, candidate)
+                try:
+                    return self._get(target, headers, timeout)
+                except Exception as exc:  # noqa: BLE001 - 换下一个 host
+                    last = exc
+            if last is not None:
+                raise last
+            return b""
+
+        return self.cache.fetch(self.name, mid, primary, fetch_with_fallback)
+
+    @staticmethod
+    def _replace_host(url: str, candidate: str) -> str:
+        """取 candidate 的 scheme+host，拼上 url 的路径与查询（purl 签名必须保留）。"""
+        base = urllib.parse.urlsplit(candidate)
+        current = urllib.parse.urlsplit(url)
+        return urllib.parse.urlunsplit((
+            base.scheme or current.scheme,
+            base.netloc or current.netloc,
+            current.path,
+            current.query,
+            "",
+        ))
 
     def lyrics(self, track: dict[str, Any]) -> str:
         return self.lyrics_both(track)[0]

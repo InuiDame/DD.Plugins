@@ -37,6 +37,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import contextlib
+
+# 单测常用 object.__new__ 构造对象，可能没有锁字段；空锁用于这类兜底路径。
+_NULL_LOCK = contextlib.nullcontext()
+
 # 嵌入式 Python 的 ._pth 不会把脚本目录加入 sys.path，这里显式补上。
 _SCRIPT_DIR_FOR_IMPORT = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR_FOR_IMPORT not in sys.path:
@@ -315,6 +320,13 @@ class MusicApp:
         self.lyric_line = ""
         self.lyric_progress = 0.0
         self.pos_ms = 0
+        # 本地播放时钟：部分环境下 FMOD_Channel_GetPosition 恒为 0，歌词/卡拉OK不能依赖它。
+        # 从收到 play 状态起按单调时钟推进，C++ 上报的位置仅作校准（取较大值）。
+        self._clockStart = 0.0
+        self._clockBasePos = 0
+        self._clockRunning = False
+        self._posLock = threading.Lock()
+        self._pushLock = threading.Lock()
         self.play_mode = self.ui_settings["play_mode"]
 
         self._conn_lock = threading.Lock()
@@ -344,11 +356,10 @@ class MusicApp:
         current["lyric_color"] = str(ui.get("lyric_color", "F0E8D6"))
         self.ui_settings = current
         self.play_mode = current["play_mode"]
-        # 打开中文翻译时若本曲只缓存了原文，重新拉一次译文（保留播放位置，不打断进度）。
-        if current.get("lyric_translation") and getattr(self, "current", None):
-            saved_pos = getattr(self, "pos_ms", 0)
+        # 翻译开关切换都要重新加载歌词：开启时补拉译文，关闭时回到纯原文。
+        # load_lyrics 会保留 pos_ms，不会打断进度。
+        if getattr(self, "current", None):
             self.load_lyrics(self.current)
-            self.pos_ms = saved_pos
         self.update_lyric()  # 翻译/卡拉OK 开关保存后立即生效
 
     # ---------- 提示与歌词 ----------
@@ -441,9 +452,51 @@ class MusicApp:
         self.lyrics_translated = parse_lrc(translated)
         self.update_lyric()
 
+    # ---------- 本地播放时钟 ----------
+    def clock_position_ms(self) -> int:
+        """按单调时钟推算播放位置；FMOD 位置不可用时用它推进歌词。"""
+        if not getattr(self, "_clockRunning", False) or getattr(self, "_clockStart", 0) <= 0:
+            return 0
+        with self._clock_lock():
+            if not self._clockRunning or self._clockStart <= 0:
+                return 0
+            elapsed = int((time.monotonic() - self._clockStart) * 1000)
+            return max(0, self._clockBasePos + elapsed)
+
+    def _clock_lock(self):
+        return getattr(self, "_posLock", None) or _NULL_LOCK
+
+    def start_clock(self, base_ms: int = 0) -> None:
+        with self._clock_lock():
+            self._clockStart = time.monotonic()
+            self._clockBasePos = max(0, int(base_ms))
+            self._clockRunning = True
+
+    def pause_clock(self) -> None:
+        with self._clock_lock():
+            if getattr(self, "_clockRunning", False) and getattr(self, "_clockStart", 0) > 0:
+                self._clockBasePos += int((time.monotonic() - self._clockStart) * 1000)
+                self._clockRunning = False
+
+    def resume_clock(self) -> None:
+        with self._clock_lock():
+            if not getattr(self, "_clockRunning", False):
+                self._clockStart = time.monotonic()
+
+    def stop_clock(self) -> None:
+        with self._clock_lock():
+            self._clockRunning = False
+            self._clockStart = 0.0
+            self._clockBasePos = 0
+
     def update_lyric(self) -> None:
         lines = getattr(self, "lyrics", [])
+        # FMOD 上报位置与本地时钟取较大者：上报可靠时精确同步，恒 0 时仍能推进。
         pos = getattr(self, "pos_ms", 0)
+        clock_pos = self.clock_position_ms()
+        if clock_pos > pos:
+            pos = clock_pos
+            self.pos_ms = pos
         line = lyric_at(lines, pos)
         progress = lyric_progress_at(lines, pos)
         ui = getattr(self, "ui_settings", {}) or {}
@@ -453,7 +506,7 @@ class MusicApp:
             if translation and translation != line:
                 line = (line + "\n" + translation) if line else translation
         if (line != getattr(self, "lyric_line", "") or
-                abs(progress - getattr(self, "lyric_progress", 0.0)) >= 0.008):
+                abs(progress - getattr(self, "lyric_progress", 0.0)) >= 0.002):
             self.lyric_line = line
             self.lyric_progress = progress
             self.push_status()
@@ -542,11 +595,14 @@ class MusicApp:
         elif command == "mode":
             self.set_play_mode(message.get("arg", "cycle"))
         elif command == "pos":
-            # 本地 FMOD 的实时播放位置，用来推进歌词。
+            # FMOD 上报位置仅作校准：只有当它比本地时钟更靠前时才采用，
+            # 避免 FMOD 位置恒 0 时把歌词进度反复拉回开头。
             try:
-                self.pos_ms = max(0, int(float(message.get("arg", "0"))))
+                reported = max(0, int(float(message.get("arg", "0"))))
             except (TypeError, ValueError):
-                self.pos_ms = 0
+                reported = 0
+            if reported > getattr(self, "pos_ms", 0):
+                self.pos_ms = reported
             self.update_lyric()
 
     # ---------- 播放控制 ----------
@@ -577,6 +633,8 @@ class MusicApp:
             with self._state_lock:
                 self.current = track
                 self.playing = True
+            self.pos_ms = 0
+            self.start_clock(0)
             self.load_lyrics(track)
             self.push_status()
             return
@@ -595,6 +653,8 @@ class MusicApp:
         with self._state_lock:
             self.current = track
             self.playing = True
+        self.pos_ms = 0
+        self.start_clock(0)
         self.load_lyrics(track)
         self.push_status()
 
@@ -602,12 +662,18 @@ class MusicApp:
         if not self.current:
             return
         self.playing = not self.playing
+        if self.playing:
+            self.resume_clock()
+        else:
+            self.pause_clock()
         self.push_status()
 
     def stop(self) -> None:
         with self._state_lock:
             self.playing = False
             self.current = None
+        self.stop_clock()
+        self.pos_ms = 0
         self.load_lyrics(None)
         self.push_status()
 
