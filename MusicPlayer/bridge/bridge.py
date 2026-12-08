@@ -983,6 +983,19 @@ class MusicApp:
 APP = MusicApp()
 
 
+def _prime_vip_status() -> None:
+    """后台预热各平台会员状态：UI 每 1.5s 轮询 snapshot() 时只读缓存，
+    绝不在 UI 线程上发外网请求（否则网络慢会让播放器面板「未响应」）。"""
+    for p in APP.providers.values():
+        prime = getattr(p, "prime_vip_status", None)
+        if not prime:
+            continue
+        try:
+            prime()
+        except Exception as exc:  # noqa: BLE001 - 预热失败不影响启动
+            log(f"vip prime failed for {getattr(p, 'name', '?')}: {exc}")
+
+
 class IpcHandler(socketserver.StreamRequestHandler):
     def handle(self) -> None:
         APP.register(self.connection)
@@ -1285,6 +1298,8 @@ class UiHandler(BaseHTTPRequestHandler):
 def main() -> None:
     ipc = IpcServer((HOST, IPC_PORT), IpcHandler)
     ui = ThreadingHTTPServer((HOST, UI_PORT), UiHandler)
+    # 后台预热会员状态缓存，避免 UI 首帧轮询 snapshot() 时同步发外网请求。
+    threading.Thread(target=_prime_vip_status, name="vip-prime", daemon=True).start()
 
     def watchdog() -> None:
         while True:

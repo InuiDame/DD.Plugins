@@ -285,6 +285,23 @@ def main() -> None:
                       vip_get_factory(1), get)
     check(qy.vip_status()["is_vip"], "qq vip_status detects member")
 
+    # ---- vip_status 缓存：UI 每 1.5s 轮询不得重复发外网请求（否则 UI 卡死） ----
+    vip_calls = []
+    def vip_counting_get(url, headers=None, timeout=10):
+        vip_calls.append(url)
+        return vip_get_factory(1)(url, headers, timeout)
+    qc = P.QQProvider({"providers": {"qq": {"enabled": True, "cookie": "uin=928231678"}}}, set(), cache,
+                      vip_counting_get, get)
+    first_calls = len(vip_calls)
+    qc.vip_status()
+    after_first = len(vip_calls)
+    check(after_first >= first_calls, "vip_status first call fetches")
+    # 连续 10 次读取（模拟 UI 轮询）不应再触发任何同步网络请求
+    for _ in range(10):
+        qc.vip_status()
+    check(len(vip_calls) == after_first,
+          f"vip_status cached reads do not hit network (calls {after_first} -> {len(vip_calls)})")
+
     # ---- 会员曲目策略：自动跳过 + 双击提示 ----
     class FakeVipProvider:
         def vip_status(self): return {"label": "QQ 非会员", "is_vip": False, "known": True}

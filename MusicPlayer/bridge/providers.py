@@ -15,6 +15,7 @@ import hashlib
 import json
 import re
 import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -176,6 +177,76 @@ class OnlineProvider:
         self._token = ""
         self._last_error = ""
         self.account_info: dict[str, Any] = {}
+        # 会员状态缓存：UI 线程每 1.5s 读 snapshot()，绝不能在那里发外网请求。
+        # 首次同步拉取（有超时上限），之后 TTL 内读缓存，过期由后台线程刷新。
+        self._vip_lock = threading.Lock()
+        self._vip_cache: dict[str, Any] | None = None
+        self._vip_cache_at = 0.0
+        self._vip_refreshing = False
+
+    # VIP 状态缓存有效期；后台刷新失败时保留旧值，避免 UI 读到空导致误判。
+    VIP_CACHE_TTL_SEC = 300.0
+    VIP_FETCH_TIMEOUT_SEC = 4.0
+
+    def vip_status(self) -> dict[str, Any]:
+        """线程安全读取会员状态：命中缓存立即返回，绝不阻塞 UI 线程。
+
+        真正的网络请求只在首次调用或缓存过期时发生；过期刷新交给后台线程，
+        当前调用先返回上一次的缓存值（没有则返回一个明确的“未知”占位）。
+        """
+        now = time.monotonic()
+        with self._vip_lock:
+            cached = self._vip_cache
+            fresh = cached is not None and (now - self._vip_cache_at) < self.VIP_CACHE_TTL_SEC
+            if fresh:
+                return dict(cached)
+            need_refresh = not self._vip_refreshing
+            if need_refresh:
+                self._vip_refreshing = True
+        if need_refresh:
+            self._spawn_vip_refresh()
+        # 有旧值就先返回旧值（后台刷新），没有则同步短超时拉取一次。
+        if cached is not None:
+            return dict(cached)
+        return self._vip_fetch_blocking()
+
+    def _spawn_vip_refresh(self) -> None:
+        def worker() -> None:
+            try:
+                result = self._fetch_vip_status()
+            except Exception:  # noqa: BLE001 - 刷新失败保留旧缓存
+                result = None
+            with self._vip_lock:
+                if result is not None:
+                    self._vip_cache = result
+                    self._vip_cache_at = time.monotonic()
+                self._vip_refreshing = False
+
+        try:
+            threading.Thread(target=worker, daemon=True, name=f"vip-{self.name}").start()
+        except Exception:  # noqa: BLE001 - 线程创建失败也要清标志
+            with self._vip_lock:
+                self._vip_refreshing = False
+
+    def _vip_fetch_blocking(self) -> dict[str, Any]:
+        """首次无缓存：短超时同步拉取，保证 UI 首帧也不会长时间卡住。"""
+        try:
+            result = self._fetch_vip_status()
+        except Exception:  # noqa: BLE001
+            result = {"label": "", "is_vip": False, "known": False}
+        with self._vip_lock:
+            self._vip_cache = result
+            self._vip_cache_at = time.monotonic()
+            self._vip_refreshing = False
+        return dict(result)
+
+    def prime_vip_status(self) -> None:
+        """由桥接启动线程调用，预热会员状态缓存，UI 首帧即可命中。"""
+        self.vip_status()
+
+    def _fetch_vip_status(self) -> dict[str, Any]:
+        """各平台实现真正的会员状态查询（可含外网请求）。"""
+        return {"label": "", "is_vip": False, "known": False}
 
     def credential(self) -> dict[str, Any]:
         providers = self.settings.get("providers", {})
@@ -189,10 +260,6 @@ class OnlineProvider:
         if not self.enabled():
             return self.hint_text
         return self._last_error
-
-    def vip_status(self) -> dict[str, Any]:
-        """各平台会员状态，切到哪家显示哪家；基类默认由子类覆写。"""
-        return {"label": "", "is_vip": False, "known": False}
 
     def search(self, query: str) -> list[dict[str, Any]]:
         if not self.enabled():
@@ -253,7 +320,7 @@ class NeteaseProvider(OnlineProvider):
             tracks.append(make_track(str(song.get("id", "")), str(song.get("name", "")), artist, self.name))
         return tracks
 
-    def vip_status(self) -> dict[str, Any]:
+    def _fetch_vip_status(self) -> dict[str, Any]:
         result: dict[str, Any] = {"label": "网易云未登录", "is_vip": False, "known": False}
         if not self.enabled():
             return result
@@ -265,6 +332,7 @@ class NeteaseProvider(OnlineProvider):
             payload = self._post(
                 "https://music.163.com/api/w/nuser/account/get", {},
                 {"Referer": "https://music.163.com/", "Cookie": cookie},
+                timeout=self.VIP_FETCH_TIMEOUT_SEC,
             )
             profile = (parse_json(payload).get("profile") or {})
             if profile:
@@ -336,7 +404,8 @@ class QQProvider(OnlineProvider):
             headers["Cookie"] = cookie
         return headers
 
-    def _call(self, module: str, method: str, param: dict[str, Any]) -> dict[str, Any]:
+    def _call(self, module: str, method: str, param: dict[str, Any],
+              timeout: float | None = None) -> dict[str, Any]:
         uin = self.account_uin()
         body = {
             "req": {"module": module, "method": method, "param": param},
@@ -345,15 +414,18 @@ class QQProvider(OnlineProvider):
         url = "https://u.y.qq.com/cgi-bin/musicu.fcg?" + urllib.parse.urlencode(
             {"data": json.dumps(body, separators=(",", ":")), "format": "json"}
         )
-        return parse_json(self._get(url, self._headers()))
+        if timeout is None:
+            return parse_json(self._get(url, self._headers()))
+        return parse_json(self._get(url, self._headers(), timeout))
 
-    def vip_status(self) -> dict[str, Any]:
+    def _fetch_vip_status(self) -> dict[str, Any]:
         """读取当前 QQ 账号会员状态；接口失败只返回未知，绝不假装是会员。"""
         result: dict[str, Any] = {"label": "QQ 未登录", "is_vip": False, "known": False}
         if not self.enabled() or not self.account_uin():
             return result
         try:
-            data = self._call("VipLogin.VipLoginInter", "vip_login_base", {}).get("req", {})
+            data = self._call("VipLogin.VipLoginInter", "vip_login_base", {},
+                              timeout=self.VIP_FETCH_TIMEOUT_SEC).get("req", {})
             if data.get("code") != 0:
                 result["label"] = "QQ 会员状态未知"
                 return result
@@ -598,7 +670,7 @@ class SpotifyProvider(OnlineProvider):
     config_key = "spotify"
     hint_text = "未启用 Spotify：需 client_id/client_secret；Web API 仅提供 30 秒试听预览。"
 
-    def vip_status(self) -> dict[str, Any]:
+    def _fetch_vip_status(self) -> dict[str, Any]:
         return {"label": "Spotify 试听（无需会员）", "is_vip": False, "known": True}
 
     def _access_token(self) -> str:
@@ -659,7 +731,7 @@ class AppleProvider(OnlineProvider):
     config_key = "apple"
     hint_text = "未启用 Apple Music：iTunes Search API 仅提供 30 秒试听预览。"
 
-    def vip_status(self) -> dict[str, Any]:
+    def _fetch_vip_status(self) -> dict[str, Any]:
         return {"label": "Apple 试听（无需会员）", "is_vip": False, "known": True}
 
     def _search(self, query: str) -> list[dict[str, Any]]:
