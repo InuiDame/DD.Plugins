@@ -694,21 +694,29 @@ class MusicApp:
     def _prefetch_next(self) -> None:
         """播放后后台预取下一首音频：慢网络下点歌也能命中缓存、立即切歌。"""
         mode = getattr(self, "play_mode", "sequence")
-        if mode == "shuffle":
-            return  # 随机模式无法预测下一首
         tracks = getattr(self, "tracks", []) or []
         current = getattr(self, "current", None)
         if not tracks or not current:
             return
-        index = next((i for i, t in enumerate(tracks) if t["id"] == current["id"]), -1)
-        if index < 0:
-            return
-        target_index = index + 1
-        if target_index >= len(tracks):
-            if mode != "loop":
+        if mode == "shuffle":
+            # 随机模式：预先选定下一首并记住，点「下一首」时直接用这个结果，
+            # 于是随机播放也能命中预取缓存，不必在点击时临时下载。
+            choices = [t for t in tracks
+                       if t["id"] != current["id"] and not self._is_vip_locked(t)]
+            if not choices:
                 return
-            target_index = 0
-        target = tracks[target_index]
+            target = random.choice(choices)
+            self._shuffle_next_id = str(target["id"])
+        else:
+            index = next((i for i, t in enumerate(tracks) if t["id"] == current["id"]), -1)
+            if index < 0:
+                return
+            target_index = index + 1
+            if target_index >= len(tracks):
+                if mode != "loop":
+                    return
+                target_index = 0
+            target = tracks[target_index]
         if self._is_vip_locked(target):
             return
         tid = str(target.get("id", ""))
@@ -792,9 +800,15 @@ class MusicApp:
         index = next((i for i, t in enumerate(playable) if self.current and t["id"] == self.current["id"]), -1)
         mode = getattr(self, "play_mode", "sequence")
         if mode == "shuffle" and direction > 0:
-            # 随机模式：下一首从其余曲目里挑，避免原地不动。
-            choices = [i for i in range(len(playable)) if i != index]
-            index = random.choice(choices) if choices else 0
+            # 随机模式：优先用后台预取时选定的曲目（点歌时直接命中缓存）。
+            preferred = getattr(self, "_shuffle_next_id", "")
+            self._shuffle_next_id = ""
+            pick = next((i for i, t in enumerate(playable)
+                         if t["id"] == preferred and i != index), -1)
+            if pick < 0:
+                choices = [i for i in range(len(playable)) if i != index]
+                pick = random.choice(choices) if choices else 0
+            index = pick
         elif mode == "loop":
             index = (index + direction) % len(playable)
         else:

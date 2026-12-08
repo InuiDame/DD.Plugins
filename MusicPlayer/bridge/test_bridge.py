@@ -563,6 +563,21 @@ def main() -> None:
     check("P2" in prefetched, "next track is prefetched in background")
     check(getattr(pa, "_prefetching", "") == "", "prefetch flag cleared after completion")
 
+    # ---- 随机模式：预取时预先选定下一首，点歌时不再临时随机 ----
+    sa = object.__new__(B.MusicApp)
+    sa.providers = {}
+    sa.tracks = [B.Track.make(f"S{i}", f"Song{i}", "A", "qq") for i in (1, 2, 3)]
+    sa.current = sa.tracks[0]
+    sa.play_mode = "shuffle"
+    sa._prefetch_next()
+    check(getattr(sa, "_shuffle_next_id", "") in ("S1", "S2", "S3")
+          and sa._shuffle_next_id != "S1", "shuffle mode preselects a different next track")
+    played = []
+    sa.play_track = lambda t: played.append(t["id"])
+    sa._shuffle_next_id = "S3"
+    sa._step(1)
+    check(played == ["S3"], "shuffle next uses prefetched choice")
+
     check(B.ERROR_HINT_TTL_SEC <= 8.0, "play error TTL shortened and confined to panel")
 
     # ---- 本地播放时钟：FMOD 位置恒 0 时仍能推进歌词进度 ----
