@@ -365,6 +365,19 @@ namespace MusicPlayer::SubtitleOverlay
 		}
 	}
 
+	void DetachOnExit()
+	{
+		g_stop.store(true);
+		if (g_window) {
+			::PostMessageW(g_window, kAppQuit, 0, 0);
+		}
+		// 不 join：loader lock 下 join 会死锁。detach 后线程靠 g_stop 与消息循环自行退出。
+		if (g_thread.joinable()) {
+			g_thread.detach();
+		}
+		g_window = nullptr;
+	}
+
 	void SetLyric(std::string_view a_utf8)
 	{
 		std::lock_guard<std::mutex> lock{ g_textLock };

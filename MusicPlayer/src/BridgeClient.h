@@ -40,6 +40,8 @@ namespace MusicPlayer::BridgeClient
 
 		void Start(const Options& a_options);
 		void Stop();
+		// DllMain 卸载时调用：只置停止标志并 detach，不 join（loader lock 下 join 会死锁）。
+		void DetachOnExit();
 		void Send(Protocol::Command a_command, std::string_view a_arg = {});
 		Stats GetStats() const;
 

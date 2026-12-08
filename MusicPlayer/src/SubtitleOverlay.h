@@ -17,6 +17,8 @@ namespace MusicPlayer::SubtitleOverlay
 	// 启动字幕层线程；失败只记日志，由调用方继续播放。
 	void Start(const Options& a_options);
 	void Stop();
+	// DllMain 卸载时调用：置停止标志并 detach，不 join（loader lock 下 join 会死锁）。
+	void DetachOnExit();
 
 	// 传入 UTF-8 歌词行；空串隐藏字幕层。
 	void SetLyric(std::string_view a_utf8);

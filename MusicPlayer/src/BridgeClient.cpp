@@ -54,6 +54,17 @@ namespace MusicPlayer::BridgeClient
 		m_connected.store(false);
 	}
 
+	void Client::DetachOnExit()
+	{
+		m_stop.store(true);
+		m_connected.store(false);
+		// 不碰 socket、不 join：DllMain 持 loader lock，任何阻塞都可能死锁。
+		// detach 后线程靠 m_stop 与 recv 超时自行退出；进程正在退出，无需等待。
+		if (m_thread.joinable()) {
+			m_thread.detach();
+		}
+	}
+
 	void Client::Send(Protocol::Command a_command, std::string_view a_arg)
 	{
 		{

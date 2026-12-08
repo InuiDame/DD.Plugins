@@ -40,7 +40,9 @@ BOOL APIENTRY DllMain(HMODULE a_module, DWORD a_reason, LPVOID)
 		}, nullptr, 0, nullptr);
 	}
 	if (a_reason == DLL_PROCESS_DETACH) {
-		// 只做内核调用：结束随游戏启动的桥接进程，不 join / 不分配 / 不 IO。
+		// 只做内核调用：置停止标志 + detach 全局线程（否则 std::thread joinable
+		// 析构会 std::terminate），结束桥接进程；全程不 join / 不分配 / 不 IO。
+		MusicPlayer::Hooks::ShutdownDetach();
 		MusicPlayer::BridgeLauncher::TerminateActiveOnDetach();
 	}
 	return TRUE;

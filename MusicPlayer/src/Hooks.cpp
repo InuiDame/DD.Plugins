@@ -263,4 +263,22 @@ namespace MusicPlayer::Hooks
 		}
 		g_enabled.store(false);
 	}
+
+	void ShutdownDetach()
+	{
+		// DllMain(PROCESS_DETACH) 持 loader lock：只置标志 + detach，不 join / 不 IO。
+		// 否则全局 std::thread 在静态析构时仍 joinable → std::terminate → 游戏闪退。
+		g_diagStop.store(true);
+		g_playbackStop.store(true);
+		CompanionWindow::DetachOnExit();
+		SubtitleOverlay::DetachOnExit();
+		g_client.DetachOnExit();
+		if (g_diagThread.joinable()) {
+			g_diagThread.detach();
+		}
+		if (g_playbackThread.joinable()) {
+			g_playbackThread.detach();
+		}
+		g_enabled.store(false);
+	}
 }

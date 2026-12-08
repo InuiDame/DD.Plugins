@@ -29,7 +29,7 @@ class FakeCache(P.Cache):
         self.root = Path(tempfile.mkdtemp(prefix="mpcache_"))
         self.calls: list[tuple[str, str, str]] = []
 
-    def fetch(self, source: str, track_id: str, url: str, get=P.http_get) -> str:
+    def fetch(self, source: str, track_id: str, url: str, get=P.http_get, urls=None, timeout=12.0) -> str:
         self.calls.append((source, track_id, url))
         if "BAD" in url:
             raise RuntimeError("音频下载失败: mock")
@@ -546,6 +546,27 @@ def main() -> None:
     replaced = qm2._replace_host(cands[0], cands[1])
     check("good.qqmusic" in replaced and "vkey=VK" in replaced,
           "host fallback keeps purl signature query")
+
+    # ---- 下载调用次数有上限：不能在 cache 的多通道里再嵌套展开所有 host（否则连点下一首会卡死）----
+    calls = []
+    def counting_get(url, headers=None, timeout=10):
+        calls.append(url)
+        if "bad.qqmusic" in url:
+            raise OSError("blocked host")
+        return b"x" * 2048
+    def vkey_multi2(url, headers=None, timeout=10):
+        return json.dumps({"req": {"code": 0, "data": {
+            "sip": hosts, "midurlinfo": [{"purl": "M500MIDNEW.mp3?vkey=VK"}],
+        }}}).encode()
+    # 用真实 Cache + 全新 id：FakeCache.fetch 不调用 get，无法验证下载次数。
+    with tempfile.TemporaryDirectory() as tmp:
+        real_cache = P.Cache(Path(tmp))
+        qm3 = P.QQProvider({"providers": {"qq": {"enabled": True, "cookie": "uin=928231678"}}}, set(),
+                           real_cache, counting_get, vkey_multi2)
+        qm3.resolve({"id": "MIDNEW", "source": "qq"})
+    # 核心回归：attempt 次数有上限，不能是 host 数 × cache 通道数的乘积爆炸
+    # （旧实现在 get 回调里再展开全部 host，单个 resolve 可能阻塞数分钟）。
+    check(len(calls) > 0 and len(calls) <= 8, f"resolve download attempts bounded (got {len(calls)})")
 
     B.CACHE_PATH = original_cache_path
 

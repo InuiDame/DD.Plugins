@@ -16,4 +16,6 @@ namespace MusicPlayer::CompanionWindow
 	void Start(const Options& a_options);
 	void Stop();
 	bool IsRunning();
+	// DllMain 卸载时调用：置停止标志并 detach，不 join（loader lock 下 join 会死锁）。
+	void DetachOnExit();
 }

@@ -15,6 +15,7 @@ import hashlib
 import json
 import re
 import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -90,6 +91,7 @@ class Cache:
         url: str,
         get: Callable[..., bytes] = http_get,
         urls: list[str] | None = None,
+        timeout: float = 12.0,
     ) -> str:
         """下载音频到本地。url 是主地址，urls 是等价备用地址（如 QQ 的多个 CDN host）。
 
@@ -123,13 +125,20 @@ class Cache:
         payload = b""
         last_error = ""
         seen: set[tuple[str, str]] = set()
+        # 总时长上限：host/通道再多也不能把一次 resolve 拖成几分钟。
+        # 到上限后立即放弃剩余通道并报明确错误，避免连点下一首时下载线程堆积。
+        deadline = time.monotonic() + max(timeout * 3.0, 12.0)
         for candidate, headers in attempts:
+            if time.monotonic() >= deadline:
+                last_error = "下载总时长超限"
+                break
             key = (candidate, headers.get("User-Agent", ""))
             if key in seen:
                 continue
             seen.add(key)
             try:
-                payload = get(candidate, headers, 25.0)
+                remaining = max(1.0, min(timeout, deadline - time.monotonic()))
+                payload = get(candidate, headers, remaining)
                 if payload and len(payload) >= 1024:
                     # 缓存始终按主地址命名，保证路径稳定、可重复命中。
                     break
@@ -530,25 +539,13 @@ class QQProvider(OnlineProvider):
                 self._last_error = "QQ 音乐未返回 MP3 播放地址（版权限制或需登录）"
             return ""
 
-        # 备用下载：把多个 CDN host 封装进 get 回调，逐个尝试。
-        # 这样保持 cache.fetch 的既有签名（FakeCache 等也能兼容），
-        # 且解决「QQ 本体能播但桥接下载失败」——通常是首个 host 被限制。
+        # 备用下载：把多个 CDN host 交给 cache.fetch 的原生 urls 参数逐个尝试。
+        # 关键：绝不能在 get 回调里再展开一次所有 host——那样每个 cache 通道都会
+        # 重跑全部 host，attempt 数变成 host×通道的乘积，单个 resolve 可能阻塞数分钟；
+        # 连点「下一首」会让多个下载线程堆积，桥接无响应，进而拖住游戏 UI。
+        # cache.fetch 已按 [主地址] + urls 逐档尝试并保留签名查询，直接用即可。
         primary = urls[0]
-
-        def fetch_with_fallback(url: str, headers: dict[str, str] | None, timeout: float) -> bytes:
-            last: Exception | None = None
-            for candidate in urls:
-                # 用当前 host 替换 URL 的 host 部分，保留 purl 与签名查询。
-                target = self._replace_host(url, candidate)
-                try:
-                    return self._get(target, headers, timeout)
-                except Exception as exc:  # noqa: BLE001 - 换下一个 host
-                    last = exc
-            if last is not None:
-                raise last
-            return b""
-
-        return self.cache.fetch(self.name, mid, primary, fetch_with_fallback)
+        return self.cache.fetch(self.name, mid, primary, self._get, urls=urls, timeout=8.0)
 
     @staticmethod
     def _replace_host(url: str, candidate: str) -> str:
