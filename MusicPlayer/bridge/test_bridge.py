@@ -651,8 +651,8 @@ def main() -> None:
     sp3 = _SkipProvider({"A", "B"})
     sa4 = _skip_app(sp3, ("A", "B"))
     sa4.play_track(sa4.tracks[0])
-    check(sa4.current is None and "没有可播放" in sa4.last_hint,
-          "all-failed playlist stops with hint and no infinite loop")
+    check(sa4.current is None and "播放失败" in sa4.last_hint,
+          "all-failed playlist stops with last concrete reason and no infinite loop")
 
     # 超过 Python 递归上限的大列表：顺延必须迭代，不能栈溢出
     big_ids = [f"X{i}" for i in range(1100)]
@@ -663,7 +663,7 @@ def main() -> None:
         ba.play_track(ba.tracks[0])
     finally:
         B.log = original_log
-    check(ba.current is None and "没有可播放" in ba.last_hint,
+    check(ba.current is None and "播放失败" in ba.last_hint,
           "large playlist skips iteratively without recursion overflow")
 
     # 自动切歌时下一首失败：从失败曲目往后顺延（含回绕）
@@ -784,6 +784,50 @@ def main() -> None:
     finally:
         B.log = original_log
     check(fb2.current is None, "netease fallback refuses mismatched title")
+
+    # ---- QQ 会员曲也走网易云回退 ----
+    class _QqVipProvider:
+        def vip_status(self):
+            return {"label": "QQ 非会员", "is_vip": False, "known": True}
+
+        def hint(self):
+            return "需要会员"
+
+        def resolve(self, track):
+            return r"C:\cache\qq-vip-should-not-play.mp3"  # 会员曲本源不该被解析
+
+        def lyrics_both(self, track):
+            return "", ""
+
+    vip_fb = _skip_app(_QqVipProvider(), ("V1", "F2"))
+    vip_netease = _FallbackNetease()
+    vip_fb.providers["netease"] = vip_netease
+    vip_fb.tracks = [B.Track(id="V1", title="目标歌曲", artist="正确歌手",
+                             source="qq", vip=True),
+                     B.Track(id="F2", title="另一首", artist="X", source="qq")]
+    vip_fb.play_track(vip_fb.tracks[0])
+    check(vip_fb.current is not None and vip_fb.current["id"] == "V1"
+          and vip_fb.current["path"] == r"C:\cache\netease.mp3"
+          and "网易云" in vip_fb.last_hint,
+          "QQ VIP track plays via netease fallback with clear hint")
+    check(not vip_netease.searched or "目标歌曲" in "".join(vip_netease.searched),
+          "QQ VIP fallback searches the matching title")
+
+    # 会员曲在网易云也找不到 → 明确提示，不假装能播
+    no_match = _FallbackNetease()
+    no_match.search = lambda query: []
+    vip_fail = _skip_app(_QqVipProvider(), ("V1",))
+    vip_fail.providers["netease"] = no_match
+    vip_fail.tracks = [B.Track(id="V1", title="冷门歌", artist="无人",
+                               source="qq", vip=True)]
+    original_log = B.log
+    B.log = lambda msg: None
+    try:
+        vip_fail.play_track(vip_fail.tracks[0])
+    finally:
+        B.log = original_log
+    check(vip_fail.current is None and "会员" in vip_fail.last_hint,
+          "VIP track with no netease match stays locked with hint")
 
     # ---- 本地播放时钟：FMOD 位置恒 0 时仍能推进歌词进度 ----
     clock_app = object.__new__(B.MusicApp)

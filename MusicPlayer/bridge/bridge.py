@@ -639,11 +639,24 @@ class MusicApp:
 
     # ---------- 播放控制 ----------
     def _is_vip_locked(self, track: Track) -> bool:
-        """曲目需要会员且当前音源账号非会员 → 不可播。"""
+        """曲目需要会员且当前音源账号非会员 → 本源不可播。"""
         if not track.get("vip"):
             return False
         provider = self.providers.get(track.get("source", ""))
         return bool(provider and not provider.vip_status().get("is_vip"))
+
+    def _can_play_via_fallback(self, track: Track) -> bool:
+        """QQ 会员曲能否借网易云播放：网易云有权曲目无需会员，值得一试。"""
+        if track.get("source") != "qq":
+            return False
+        provider = self.providers.get("netease")
+        return bool(provider and hasattr(provider, "search") and provider.enabled())
+
+    def _is_unplayable(self, track: Track) -> bool:
+        """完全不可播：会员锁定且没有可用的跨源回退。"""
+        if not self._is_vip_locked(track):
+            return False
+        return not self._can_play_via_fallback(track)
 
     def _new_seek(self) -> int:
         """用户主动切歌：递增代号，作废之前仍在后台下载/顺延的旧流程。"""
@@ -663,13 +676,38 @@ class MusicApp:
         # 否则旧顺延恢复后会覆盖用户刚切到的能播曲目。
         epoch = self._new_seek() if _epoch is None else _epoch
         skip = _skip if _skip is not None else set()
+        last_reason = ""
         while True:
             if self._seek_stale(epoch):
                 return
             if self._is_vip_locked(track):
+                # QQ 会员曲：先按歌名+歌手去网易云找同一首有权版本顶上。
+                fallback_path = ""
+                if self._can_play_via_fallback(track):
+                    if self._seek_stale(epoch):
+                        return
+                    fallback_path = self._resolve_from_netease(track)
+                if self._seek_stale(epoch):
+                    return
+                if fallback_path:
+                    track["path"] = fallback_path
+                    with self._state_lock:
+                        if self._seek_stale(epoch):
+                            return
+                        self.current = track
+                        self.playing = True
+                    self.pos_ms = 0
+                    self.start_clock(0)
+                    self.load_lyrics(track, background=True)
+                    self.set_hint(f"「{track.get('title', '')}」QQ 需会员，已改用网易云版本播放",
+                                  ERROR_HINT_TTL_SEC)
+                    self.push_status()
+                    self._prefetch_next()
+                    return
                 source = track.get("source", "")
                 status = self.providers[source].vip_status() if source in self.providers else {}
-                self.set_hint(f"「{track.get('title', '')}」需要会员"
+                last_reason = f"「{track.get('title', '')}」需要会员"
+                self.set_hint(f"{last_reason}"
                               f"（{status.get('label', '')}），已跳过并继续播放", ERROR_HINT_TTL_SEC)
                 log(self.current_hint())
                 self.push_status()
@@ -719,8 +757,8 @@ class MusicApp:
                     self._prefetch_next()
                     return
                 reason = provider.hint() if provider else "未知音源"
-                self.set_hint(f"「{track.get('title', '')}」播放失败：{reason}，已跳过并继续播放",
-                              ERROR_HINT_TTL_SEC)
+                last_reason = f"「{track.get('title', '')}」播放失败：{reason}"
+                self.set_hint(f"{last_reason}，已跳过并继续播放", ERROR_HINT_TTL_SEC)
                 log(self.current_hint())
                 self.push_status()
 
@@ -728,7 +766,8 @@ class MusicApp:
                 return
             candidate = self._next_playable(track, skip)
             if candidate is None:
-                self.set_hint("播放列表中没有可播放的曲目", ERROR_HINT_TTL_SEC)
+                # 全部失败：保留最后一个具体原因（如会员限制），比笼统提示更有用。
+                self.set_hint(last_reason or "播放列表中没有可播放的曲目", ERROR_HINT_TTL_SEC)
                 self.push_status()
                 return
             track = candidate
@@ -783,7 +822,7 @@ class MusicApp:
             return None
         for offset in range(1, len(tracks) + 1):
             candidate = tracks[(index + offset) % len(tracks)]
-            if str(candidate.get("id", "")) in skip or self._is_vip_locked(candidate):
+            if str(candidate.get("id", "")) in skip or self._is_unplayable(candidate):
                 continue
             return candidate
         return None
@@ -889,8 +928,8 @@ class MusicApp:
     def _step(self, direction: int) -> None:
         if not self.tracks:
             return
-        # 自动切歌只在可播曲目间移动，非会员的会员曲目被跳过。
-        playable = [t for t in self.tracks if not self._is_vip_locked(t)]
+        # 自动切歌只在可播曲目间移动；QQ 会员曲可借网易云播放，不再一律跳过。
+        playable = [t for t in self.tracks if not self._is_unplayable(t)]
         if not playable:
             self.set_hint("当前列表的曲目都需要会员，无可播放曲目", ERROR_HINT_TTL_SEC)
             self.push_status()
