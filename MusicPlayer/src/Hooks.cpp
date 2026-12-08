@@ -18,6 +18,7 @@ namespace MusicPlayer::Hooks
 		bool                     g_muteGameMusic = true;
 		std::string              g_currentPath;
 		std::string              g_currentTitle;
+		std::mutex               g_titleMutex;   // OnStatus 写、DiagLoop 读，避免 std::string 数据竞争
 		std::thread              g_diagThread;
 		std::atomic<bool>        g_diagStop{ false };
 		std::thread              g_playbackThread;
@@ -35,7 +36,10 @@ namespace MusicPlayer::Hooks
 
 		void OnStatus(const Protocol::Status& a_status)
 		{
-			g_currentTitle = a_status.title;
+			{
+				std::lock_guard<std::mutex> lock{ g_titleMutex };
+				g_currentTitle = a_status.title;
+			}
 
 			// 设置面板的改动由桥接随状态下发，立即生效，无需重启游戏。
 			g_muteGameMusic = a_status.muteGameMusic;
@@ -109,9 +113,14 @@ namespace MusicPlayer::Hooks
 					const auto fmod = FmodControl::GetStats();
 					const auto play = Playback::GetStats();
 					const auto net = g_client.GetStats();
+					std::string title;
+					{
+						std::lock_guard<std::mutex> lock{ g_titleMutex };
+						title = g_currentTitle;
+					}
 					INFO("[DIAG] title='{}' fmod(hook={},bus={},mute={},fail={}) play(init={},plays={},fail={},ready={}) "
 						 "bridge(conn={},reconn={},status={},cmd={},bad={},connected={})",
-						g_currentTitle,
+						title,
 						fmod.hookCalls, fmod.busFound, fmod.muteChanges, fmod.failures,
 						play.initializes, play.plays, play.failures, play.ready,
 						net.connects, net.reconnects, net.statuses, net.commands, net.badLines, net.connected);

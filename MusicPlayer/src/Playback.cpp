@@ -38,6 +38,12 @@ namespace MusicPlayer::Playback
 		std::atomic<bool> g_ready{ false };
 		bool              g_borrowed = false;  // 使用游戏自己的 low-level System，不 Close/Release
 
+		// FMOD low-level System 以 flags=0 初始化，未启用 FMOD_INIT_THREADSAFE，跨线程调用必须串行化。
+		// OnStatus（桥接客户端线程）切歌会 Stop/Release/Play，PlaybackTickLoop（独立线程）同时
+		// Update/GetPositionMs；若并发访问同一 g_system/g_channel，会 use-after-free 导致游戏闪退。
+		// 所有公开 API 共用这把锁；内部 helper（EnsureSystem/ReleaseCurrentSound/Bind）由调用方持锁。
+		std::mutex g_fmodMutex;
+
 		FnSystemCreate       f_create = nullptr;
 		FnSystemInit         f_init = nullptr;
 		FnSystemCreateStream f_stream = nullptr;
@@ -78,6 +84,7 @@ namespace MusicPlayer::Playback
 
 	bool Initialize(const std::filesystem::path& a_gameWin64Dir, float a_volume)
 	{
+		std::lock_guard<std::mutex> lock{ g_fmodMutex };
 		g_volume = a_volume;
 		const auto dll = a_gameWin64Dir / "fmod.dll";
 
@@ -156,6 +163,7 @@ namespace MusicPlayer::Playback
 
 	bool Play(std::string_view a_pathUtf8)
 	{
+		std::lock_guard<std::mutex> lock{ g_fmodMutex };
 		if (!g_ready.load() || !f_stream || !f_play || !EnsureSystem()) {
 			return false;
 		}
@@ -190,6 +198,7 @@ namespace MusicPlayer::Playback
 
 	void Pause(bool a_value)
 	{
+		std::lock_guard<std::mutex> lock{ g_fmodMutex };
 		if (g_channel && f_setPaused) {
 			f_setPaused(g_channel, a_value ? 1 : 0);
 		}
@@ -197,11 +206,13 @@ namespace MusicPlayer::Playback
 
 	void Stop()
 	{
+		std::lock_guard<std::mutex> lock{ g_fmodMutex };
 		ReleaseCurrentSound();
 	}
 
 	void SetVolume(float a_volume)
 	{
+		std::lock_guard<std::mutex> lock{ g_fmodMutex };
 		g_volume = a_volume;
 		if (g_channel && f_setVolume) {
 			f_setVolume(g_channel, g_volume);
@@ -210,6 +221,7 @@ namespace MusicPlayer::Playback
 
 	void Update()
 	{
+		std::lock_guard<std::mutex> lock{ g_fmodMutex };
 		// 借用游戏 System 时，游戏自己的 Studio::update 每帧已更新 core，不重复更新。
 		if (!g_borrowed && g_ready.load() && g_system && f_update) {
 			f_update(g_system);
@@ -218,6 +230,7 @@ namespace MusicPlayer::Playback
 
 	void Shutdown()
 	{
+		std::lock_guard<std::mutex> lock{ g_fmodMutex };
 		g_ready.store(false);
 		ReleaseCurrentSound();
 		if (!g_borrowed && g_system) {
@@ -234,6 +247,7 @@ namespace MusicPlayer::Playback
 
 	std::uint64_t GetPositionMs()
 	{
+		std::lock_guard<std::mutex> lock{ g_fmodMutex };
 		if (!g_channel || !f_getPosition) {
 			return 0;
 		}
@@ -247,6 +261,7 @@ namespace MusicPlayer::Playback
 
 	Stats GetStats()
 	{
+		std::lock_guard<std::mutex> lock{ g_fmodMutex };
 		return Stats{ g_initializes, g_plays, g_failures, g_ready.load() };
 	}
 }
