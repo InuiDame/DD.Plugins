@@ -646,11 +646,16 @@ class MusicApp:
         return bool(provider and not provider.vip_status().get("is_vip"))
 
     def _can_play_via_fallback(self, track: Track) -> bool:
-        """QQ 会员曲能否借网易云播放：网易云有权曲目无需会员，值得一试。"""
+        """QQ 会员曲能否借网易云播放。
+
+        这是内部兜底，不是用户主动选择音源，因此**不受 providers.netease.enabled 限制**：
+        网易云搜索/播放的公开接口无需 cookie，实测可用。用户没开启网易云只是不把它
+        列进搜索来源，不代表不能用来救 QQ 播不了的歌。
+        """
         if track.get("source") != "qq":
             return False
         provider = self.providers.get("netease")
-        return bool(provider and hasattr(provider, "search") and provider.enabled())
+        return bool(provider and (hasattr(provider, "search") or hasattr(provider, "_search")))
 
     def _is_unplayable(self, track: Track) -> bool:
         """完全不可播：会员锁定且没有可用的跨源回退。"""
@@ -682,11 +687,11 @@ class MusicApp:
                 return
             if self._is_vip_locked(track):
                 # QQ 会员曲：先按歌名+歌手去网易云找同一首有权版本顶上。
-                fallback_path = ""
+                fallback_path, fallback_loose = "", False
                 if self._can_play_via_fallback(track):
                     if self._seek_stale(epoch):
                         return
-                    fallback_path = self._resolve_from_netease(track)
+                    fallback_path, fallback_loose = self._resolve_from_netease(track)
                 if self._seek_stale(epoch):
                     return
                 if fallback_path:
@@ -699,7 +704,8 @@ class MusicApp:
                     self.pos_ms = 0
                     self.start_clock(0)
                     self.load_lyrics(track, background=True)
-                    self.set_hint(f"「{track.get('title', '')}」QQ 需会员，已改用网易云版本播放",
+                    version = "网易云相似版本（可能非原唱）" if fallback_loose else "网易云版本"
+                    self.set_hint(f"「{track.get('title', '')}」QQ 需会员，已改用{version}播放",
                                   ERROR_HINT_TTL_SEC)
                     self.push_status()
                     self._prefetch_next()
@@ -736,11 +742,13 @@ class MusicApp:
                     self.spotify_external = False
                 provider = self.providers.get(track.get("source", "local"))
                 path = provider.resolve(track) if provider else ""
+                fallback_loose, used_fallback = False, False
                 # QQ 直链偶发 HTTP 失败，但同一首歌网易云往往有可播版本：按歌名+歌手回退。
                 if not path and track.get("source") == "qq":
                     if self._seek_stale(epoch):
                         return
-                    path = self._resolve_from_netease(track)
+                    path, fallback_loose = self._resolve_from_netease(track)
+                    used_fallback = bool(path)
                 if self._seek_stale(epoch):
                     return  # 下载期间用户已手动切歌，丢弃这次结果
                 if path:
@@ -753,6 +761,10 @@ class MusicApp:
                     self.pos_ms = 0
                     self.start_clock(0)
                     self.load_lyrics(track, background=True)
+                    if used_fallback:
+                        version = "网易云相似版本（可能非原唱）" if fallback_loose else "网易云版本"
+                        self.set_hint(f"「{track.get('title', '')}」QQ 播放失败，已改用{version}播放",
+                                      ERROR_HINT_TTL_SEC)
                     self.push_status()
                     self._prefetch_next()
                     return
@@ -772,43 +784,72 @@ class MusicApp:
                 return
             track = candidate
 
-    def _resolve_from_netease(self, track: Track) -> str:
-        """QQ 下载失败时按歌名+歌手在网易云找同一首歌并返回可播直链；不匹配就不播。"""
-        provider = self.providers.get("netease")
-        if not provider or not hasattr(provider, "search") or not provider.enabled():
+    def _fallback_search(self, provider: Any, query: str) -> list[Any]:
+        """兜底搜索：网易云没在设置里启用时直接走公开接口，不受 enabled 开关限制。"""
+        if getattr(provider, "enabled", lambda: True)():
+            return provider.search(query)
+        try:
+            return provider._search(query)
+        except Exception as exc:  # noqa: BLE001 - 回退失败不影响原错误处理
+            log(f"netease fallback search failed: {type(exc).__name__}")
+            return []
+
+    def _fallback_resolve(self, provider: Any, track: Track) -> str:
+        """兜底取直链：同上，未启用时绕过公开方法的 enabled 检查。"""
+        if getattr(provider, "enabled", lambda: True)():
+            return provider.resolve(track)
+        try:
+            return provider._resolve(track)
+        except Exception as exc:  # noqa: BLE001
+            log(f"netease fallback resolve failed: {type(exc).__name__}")
             return ""
+
+    def _resolve_from_netease(self, track: Track) -> tuple[str, bool]:
+        """QQ 不可播时从网易云找同一首歌的可播直链。
+
+        返回 (直链, 是否宽松匹配)。严格轮要求歌名一致且歌手有交集；若整首歌在
+        网易云只有同名不同版本（翻唱/现场版等），宽松轮去掉歌名括号后缀后再试，
+        并通过第二个返回值让界面明确提示「可能非原唱」，不悄悄张冠李戴。
+        """
+        provider = self.providers.get("netease")
+        if not provider or not (hasattr(provider, "search") or hasattr(provider, "_search")):
+            return "", False
         title = str(track.get("title", "")).strip()
         artist = str(track.get("artist", "")).strip()
         if not title:
-            return ""
+            return "", False
         query = " ".join(part for part in (title, artist) if part)
-        try:
-            results = provider.search(query)
-        except Exception as exc:  # noqa: BLE001 - 回退失败不影响原错误处理
-            log(f"netease fallback search failed: {type(exc).__name__}")
-            return ""
+        results = self._fallback_search(provider, query)
 
         def norm(value: Any) -> str:
             return re.sub(r"\s+", "", str(value or "")).casefold()
 
+        def without_suffix(value: Any) -> str:
+            return re.sub(r"[（(][^）)]*[）)]", "", norm(value))
+
         wanted_title = norm(title)
+        wanted_loose = without_suffix(title)
         wanted_artist = norm(artist)
-        for candidate in results:
-            if not isinstance(candidate, dict) or norm(candidate.get("title")) != wanted_title:
-                continue
-            candidate_artist = norm(candidate.get("artist"))
-            if wanted_artist and candidate_artist and \
-                    wanted_artist not in candidate_artist and candidate_artist not in wanted_artist:
-                continue
-            try:
-                path = provider.resolve(candidate)
-            except Exception as exc:  # noqa: BLE001
-                log(f"netease fallback resolve failed: {type(exc).__name__}")
-                continue
-            if path:
-                log(f"qq track '{title}' fell back to netease id={candidate.get('id', '')}")
-                return path
-        return ""
+        for strict in (True, False):
+            for candidate in results:
+                if not isinstance(candidate, dict):
+                    continue
+                if strict:
+                    if norm(candidate.get("title")) != wanted_title:
+                        continue
+                elif without_suffix(candidate.get("title")) != wanted_loose:
+                    continue
+                if strict and wanted_artist:
+                    candidate_artist = norm(candidate.get("artist"))
+                    if candidate_artist and \
+                            wanted_artist not in candidate_artist and candidate_artist not in wanted_artist:
+                        continue
+                path = self._fallback_resolve(provider, candidate)
+                if path:
+                    log(f"qq track '{title}' fell back to netease id={candidate.get('id', '')} "
+                        f"(strict={strict})")
+                    return path, not strict
+        return "", False
 
     def _next_playable(self, failed: Track, skip: set[str]) -> Track | None:
         """从失败曲目往后找下一首可播曲目；顺序模式失败也回绕，避免末尾停播。"""

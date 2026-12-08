@@ -829,6 +829,62 @@ def main() -> None:
     check(vip_fail.current is None and "会员" in vip_fail.last_hint,
           "VIP track with no netease match stays locked with hint")
 
+    # ---- 关键回归：网易云未在设置中启用时，内部兜底仍必须可用 ----
+    # 真实用户配置里 providers.netease.enabled=false，曾经导致所有回退直接失效。
+    class _DisabledNetease:
+        def __init__(self):
+            self.searched = []
+            self.resolved = []
+
+        def enabled(self):
+            return False
+
+        def _search(self, query):
+            self.searched.append(query)
+            return [{"id": "N9", "title": "目标歌曲", "artist": "正确歌手",
+                     "source": "netease"}]
+
+        def _resolve(self, track):
+            self.resolved.append(track["id"])
+            return r"C:\cache\netease-disabled.mp3"
+
+    disabled_netease = _DisabledNetease()
+    disabled_app = _skip_app(_QqFailProvider(), ("Q1",))
+    disabled_app.providers["netease"] = disabled_netease
+    disabled_app.tracks = [B.Track(id="Q1", title="目标歌曲", artist="正确歌手", source="qq")]
+    disabled_app.play_track(disabled_app.tracks[0])
+    check(disabled_app.current is not None
+          and disabled_app.current["path"] == r"C:\cache\netease-disabled.mp3",
+          "fallback works even when netease is disabled in settings")
+    check(bool(disabled_netease.searched) and disabled_netease.resolved == ["N9"],
+          "disabled netease uses public search/resolve directly")
+
+    disabled_vip = _skip_app(_QqVipProvider(), ("V1",))
+    disabled_vip.providers["netease"] = _DisabledNetease()
+    disabled_vip.tracks = [B.Track(id="V1", title="目标歌曲", artist="正确歌手",
+                                   source="qq", vip=True)]
+    disabled_vip.play_track(disabled_vip.tracks[0])
+    check(disabled_vip.current is not None and "网易云" in disabled_vip.last_hint,
+          "VIP fallback also works when netease is disabled")
+
+    # 同名不同版本（翻唱/现场）走宽松轮，但必须明确提示可能非原唱
+    class _LooseNetease(_FallbackNetease):
+        def search(self, query):
+            return [{"id": "N3", "title": "目标歌曲 (现场版)", "artist": "其他歌手",
+                     "source": "netease"}]
+
+        def resolve(self, track):
+            return r"C:\cache\netease-loose.mp3" if track["id"] == "N3" else ""
+
+    loose_app = _skip_app(_QqFailProvider(), ("Q1",))
+    loose_app.providers["netease"] = _LooseNetease()
+    loose_app.tracks = [B.Track(id="Q1", title="目标歌曲", artist="正确歌手", source="qq")]
+    loose_app.play_track(loose_app.tracks[0])
+    check(loose_app.current is not None
+          and loose_app.current["path"] == r"C:\cache\netease-loose.mp3"
+          and "可能非原唱" in loose_app.last_hint,
+          "same-title different-version fallback is labeled as possibly not original")
+
     # ---- 本地播放时钟：FMOD 位置恒 0 时仍能推进歌词进度 ----
     clock_app = object.__new__(B.MusicApp)
     clock_app._posLock = __import__("threading").Lock()
