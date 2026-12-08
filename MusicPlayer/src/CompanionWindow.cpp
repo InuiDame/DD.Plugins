@@ -131,7 +131,7 @@ namespace MusicPlayer::CompanionWindow
 		HWND                      g_setColorEdit = nullptr;
 		HWND                      g_loginStatus = nullptr;
 		HWND                      g_accountControls[6]{}; // 5 个账户按钮 + 登录状态
-		HWND                      g_settingsControls[16]{}; // 设置层控件（含静态说明）
+		HWND                      g_settingsControls[32]{}; // 设置层控件（含静态说明），须容纳全部新增项
 		std::size_t               g_settingsControlCount = 0;
 		HFONT                     g_font = nullptr;
 		HBRUSH                    g_panelBrush = nullptr;
@@ -1017,13 +1017,13 @@ namespace MusicPlayer::CompanionWindow
 				const HWND saveButton = AddButton2(a_window, L"保存设置", kIdSaveSettings, 16, kSettingsY + 146, 100);
 				RememberSettingControl(saveButton);
 				AddSettingStatic(a_window,
-					L"音量条调整后自动保存为默认音量；保存设置立即生效并写回 MusicPlayer.cfg。",
+					L"音量条自动保存；保存设置即时生效并写回 cfg。",
 					0, 130, kSettingsY + 146, 474, 24);
 				AddSettingStatic(a_window,
-					L"快捷键：Alt+M 显示/隐藏；Ctrl+Alt+Home 播放/暂停、End 停止、←/→ 切歌、↑/↓ 音量。",
+					L"快捷键 Alt+M 显隐；Ctrl+Alt+Home 播放/暂停、End 停止、←/→ 切歌、↑/↓ 音量",
 					0, 16, kSettingsY + 180, 588, 24);
 				AddSettingStatic(a_window,
-					L"歌词：网易云 / QQ 自动拉取 LRC 与中文翻译；卡拉OK 按进度渐亮；无歌词静默跳过。",
+					L"歌词：网易云/QQ 拉取 LRC 与中文翻译；卡拉OK 渐亮；无歌词静默跳过",
 					0, 16, kSettingsY + 212, 588, 24);
 				for (const HWND control : g_settingsControls) {
 					if (control) {
