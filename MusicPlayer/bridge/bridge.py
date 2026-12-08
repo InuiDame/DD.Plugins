@@ -144,7 +144,7 @@ def save_json(path: Path, value: Any) -> None:
         log(f"cannot write {path.name}: {exc}")
 
 
-ERROR_HINT_TTL_SEC = 15.0  # 播放错误提示显示 15 秒后自动消失
+ERROR_HINT_TTL_SEC = 8.0  # 播放错误只在播放器面板显示，8 秒后自动消失（不再占用歌词字幕层）
 
 
 def parse_lrc(text: str) -> list[tuple[int, str]]:
@@ -344,6 +344,11 @@ class MusicApp:
         current["lyric_color"] = str(ui.get("lyric_color", "F0E8D6"))
         self.ui_settings = current
         self.play_mode = current["play_mode"]
+        # 打开中文翻译时若本曲只缓存了原文，重新拉一次译文（保留播放位置，不打断进度）。
+        if current.get("lyric_translation") and getattr(self, "current", None):
+            saved_pos = getattr(self, "pos_ms", 0)
+            self.load_lyrics(self.current)
+            self.pos_ms = saved_pos
         self.update_lyric()  # 翻译/卡拉OK 开关保存后立即生效
 
     # ---------- 提示与歌词 ----------
@@ -378,11 +383,11 @@ class MusicApp:
 
     def load_lyrics(self, track: Track | None) -> None:
         # 单测会用 object.__new__ 构造对象，属性用 getattr 兜底。
+        # 注意：不重置 pos_ms——切歌/补拉译文时保留播放位置，歌词才能立即对上当前进度。
         self.lyrics = []
         self.lyrics_translated = []
         self.lyric_line = ""
         self.lyric_progress = 0.0
-        self.pos_ms = 0
         if not track:
             return
         source = track.get("source", "")
@@ -405,20 +410,29 @@ class MusicApp:
                     raw = value
                 else:
                     translated = value
-        if not raw:
+        want_translation = bool((getattr(self, "ui_settings", {}) or {}).get("lyric_translation"))
+        have_both = bool(raw) and (bool(translated) or not want_translation)
+        if not have_both:
             try:
                 if hasattr(provider, "lyrics_both"):
-                    raw, translated = provider.lyrics_both(track)
+                    fetched_raw, fetched_trans = provider.lyrics_both(track)
+                    # 旧缓存只有原文时，即便译文请求失败也保留原文，只用新拉到的译文补齐。
+                    if not raw:
+                        raw = fetched_raw
+                    translated = fetched_trans or translated
                 else:
-                    raw = provider.lyrics(track) if hasattr(provider, "lyrics") else ""
+                    if not raw:
+                        raw = provider.lyrics(track) if hasattr(provider, "lyrics") else ""
                     translated = ""
             except Exception as exc:  # noqa: BLE001
                 log(f"lyrics unavailable for {track.get('title', '')}: {type(exc).__name__}: {exc}")
-                raw, translated = "", ""
-            if raw:
+                if not raw:
+                    raw, translated = "", ""
+            if raw or translated:
                 try:
                     lyric_dir.mkdir(parents=True, exist_ok=True)
-                    cache_file.write_text(raw, encoding="utf-8")
+                    if raw:
+                        cache_file.write_text(raw, encoding="utf-8")
                     if translated:
                         trans_file.write_text(translated, encoding="utf-8")
                 except OSError:
@@ -439,7 +453,7 @@ class MusicApp:
             if translation and translation != line:
                 line = (line + "\n" + translation) if line else translation
         if (line != getattr(self, "lyric_line", "") or
-                abs(progress - getattr(self, "lyric_progress", 0.0)) >= 0.02):
+                abs(progress - getattr(self, "lyric_progress", 0.0)) >= 0.008):
             self.lyric_line = line
             self.lyric_progress = progress
             self.push_status()

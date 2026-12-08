@@ -717,10 +717,11 @@ namespace MusicPlayer::CompanionWindow
 			const std::string status = stateText + "  " + data.value("title", "") + " — " + data.value("artist", "");
 			SetText(g_status, status);
 
-			// 提示行只显示带 TTL 的播放错误或当前歌词；常驻信息放到账户层，避免盖住歌词。
+			// 播放错误只在面板独立提示行显示（带 TTL，8 秒后消失），歌词只走字幕层。
 			const std::string error = data.value("error", "");
+			const std::string info = data.value("hint", "");
 			g_hintIsError = !error.empty();
-			const std::string hint = g_hintIsError ? error : data.value("lyric", "");
+			const std::string hint = g_hintIsError ? error : info;
 			SetText(g_hint, hint);
 			if (g_hint) {
 				::ShowWindow(g_hint, hint.empty() ? SW_HIDE : SW_SHOWNOACTIVATE);

@@ -7,6 +7,7 @@ import json
 import sys
 import tempfile
 import time
+import urllib.error
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -429,13 +430,68 @@ def main() -> None:
         picked.clear()
         step_app.play_mode = "shuffle"
         step_app._step(1)
-        check(bool(picked) and picked[0] != "id0", "shuffle mode picks a different track")
+        # 注意：mock 的 play_track 不更新 current，此时 current 仍是 id2；随机只能选 id0/id1。
+        check(bool(picked) and picked[0] != "id2", "shuffle mode picks a different track")
         step_app.set_play_mode("cycle")
         check(step_app.play_mode == "loop" and
               json.loads(temp_settings.read_text(encoding="utf-8"))["ui"]["play_mode"] == "loop",
               "play mode cycle persists")
     finally:
         B.SETTINGS_PATH = original_settings_path
+
+    # ---- HTTP 备用下载：首个通道失败后换 Referer/HTTPS 重试 ----
+    calls: list[tuple[str, dict]] = []
+
+    def flaky_get(url: str, headers=None, timeout=10.0):
+        calls.append((url, dict(headers or {})))
+        if len(calls) < 2:
+            raise urllib.error.HTTPError(url, 403, "forbidden", None, None)
+        return b"x" * 2048
+
+    import tempfile as _tf
+    cache_dir = Path(_tf.mkdtemp(prefix="mpfallback_"))
+    real_cache = P.Cache(cache_dir)
+    saved_path = real_cache.fetch("netease", "t1", "https://x/a.mp3", flaky_get)
+    check(len(calls) >= 2 and Path(saved_path).stat().st_size == 2048,
+          "cache fetch retries backup channel after HTTP error")
+
+    def always_fail(url: str, headers=None, timeout=10.0):
+        raise urllib.error.HTTPError(url, 404, "missing", None, None)
+
+    try:
+        P.Cache(cache_dir).fetch("netease", "t2", "https://x/b.mp3", always_fail)
+        check(False, "exhausted download channels raise explicit error")
+    except RuntimeError as exc:
+        check("备用通道" in str(exc), "exhausted download channels raise explicit error")
+
+    # ---- 旧缓存只有原文时，开启翻译后补拉译文（缓存重定向到临时目录，不碰真实数据）----
+    original_cache_path = B.CACHE_PATH
+    temp_cache = Path(_tf.mkdtemp(prefix="mplyric_"))
+    B.CACHE_PATH = temp_cache
+    lyric_dir = B.CACHE_PATH / "lyrics"
+    lyric_dir.mkdir(parents=True, exist_ok=True)
+    safe = "netease-oldonly"
+    (lyric_dir / f"{safe}.lrc").write_text("[00:01]原文\n", encoding="utf-8")
+    trans_path = lyric_dir / f"{safe}.trans.lrc"
+    if trans_path.exists():
+        trans_path.unlink()
+    class _LyricProvider:
+        def lyrics_both(self, t):
+            return "[00:01]原文\n", "[00:01]译文\n"
+
+    lyric_app = object.__new__(B.MusicApp)
+    lyric_app.providers = {"netease": _LyricProvider()}
+    lyric_app.ui_settings = {"lyric_translation": True}
+    lyric_app.pos_ms = 1200
+    lyric_app.lyric_line = ""
+    lyric_app.lyric_progress = 0.0
+    lyric_app.push_status = lambda: None
+    lyric_app.load_lyrics(B.Track.make("oldonly", "Song", "A", "netease"))
+    check("译文" in lyric_app.lyric_line and "原文" in lyric_app.lyric_line,
+          "cached original only still fetches and merges translation when enabled")
+
+    check(B.ERROR_HINT_TTL_SEC <= 8.0, "play error TTL shortened and confined to panel")
+    B.CACHE_PATH = original_cache_path
 
     print("== ALL PASS ==" if not FAILURES else f"{len(FAILURES)} FAILURES")
     return 1 if FAILURES else 0

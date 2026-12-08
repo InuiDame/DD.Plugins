@@ -94,12 +94,43 @@ class Cache:
             "apple": "https://music.apple.com/",
             "spotify": "https://open.spotify.com/",
         }
-        try:
-            payload = get(url, {"User-Agent": USER_AGENT, "Referer": referers.get(source, "https://music.163.com/")}, 25.0)
-        except Exception as exc:  # noqa: BLE001 - 网络失败必须降级为明确提示
-            raise RuntimeError(f"音频下载失败: {type(exc).__name__}") from exc
-        if len(payload) < 1024:
-            raise RuntimeError("音频下载内容过短")
+        default_referer = referers.get(source, "https://music.163.com/")
+
+        # 备用下载方案：网络抖动/区域 403 时逐档重试，避免单次 HTTPError 直接判失败。
+        # 1) 默认请求；2) 换 UA/Referer 重试；3) 强制 HTTPS；4) 去掉 URL 里的签名查询再试。
+        alt_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/121 Safari/537.36"
+        attempts: list[tuple[str, dict[str, str]]] = [
+            (url, {"User-Agent": USER_AGENT, "Referer": default_referer}),
+            (url, {"User-Agent": alt_ua, "Referer": "https://www.google.com/", "Accept": "*/*"}),
+        ]
+        if url.startswith("http://"):
+            attempts.append(("https://" + url[len("http://"):],
+                             {"User-Agent": USER_AGENT, "Referer": default_referer}))
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.query:
+            attempts.append((urllib.parse.urlunsplit(
+                (parsed.scheme, parsed.netloc, parsed.path, "", "")),
+                {"User-Agent": USER_AGENT, "Referer": default_referer}))
+
+        payload = b""
+        last_error = ""
+        seen: set[tuple[str, str]] = set()
+        for candidate, headers in attempts:
+            key = (candidate, headers.get("User-Agent", ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                payload = get(candidate, headers, 25.0)
+                if payload and len(payload) >= 1024:
+                    break
+                if payload:
+                    last_error = "音频下载内容过短"
+                    payload = b""
+            except Exception as exc:  # noqa: BLE001 - 单通道失败继续尝试备用通道
+                last_error = type(exc).__name__
+        if not payload:
+            raise RuntimeError(f"音频下载失败（含备用通道）: {last_error or '无可用通道'}")
         target.write_bytes(payload)
         return str(target)
 

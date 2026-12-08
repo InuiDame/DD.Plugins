@@ -45,11 +45,8 @@ namespace MusicPlayer::Hooks
 			SubtitleOverlay::SetKaraoke(a_status.lyricKaraoke);
 			SubtitleOverlay::SetProgress(a_status.lyricProgress);
 
-			// 只有带 TTL 的播放错误进字幕层；「已读取歌单」这类常驻信息不得盖住歌词。
+			// 字幕层只显示歌词。播放错误改由播放器面板独立提示行显示，不占用歌词位置。
 			SubtitleOverlay::SetLyric(a_status.lyric);
-			if (!a_status.error.empty()) {
-				SubtitleOverlay::SetError(a_status.error);
-			}
 
 			// 音量由桥接统一持有，任何状态推送都同步到本地 FMOD 通道。
 			Playback::SetVolume(a_status.volume);
@@ -87,8 +84,8 @@ namespace MusicPlayer::Hooks
 				std::uint64_t ticks = 0;
 				while (!g_playbackStop.load()) {
 					Playback::Update();
-					// 每 500ms 把本地 FMOD 的播放位置回报给桥接，驱动歌词滚动。
-					if (++ticks % 50 == 0) {
+					// 每 40ms 回报本地 FMOD 播放位置：卡拉OK逐字渐亮需要比 500ms 更细的进度粒度。
+					if (++ticks % 4 == 0) {
 						g_client.Send(Protocol::Command::Pos,
 							std::to_string(Playback::GetPositionMs()));
 					}

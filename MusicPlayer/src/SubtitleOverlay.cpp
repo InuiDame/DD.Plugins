@@ -25,8 +25,6 @@ namespace MusicPlayer::SubtitleOverlay
 		std::mutex                           g_optionsLock;
 		std::mutex                           g_textLock;
 		std::string                          g_lyric;
-		std::string                          g_error;
-		std::chrono::steady_clock::time_point g_errorUntil{};
 		HWND                                 g_window = nullptr;
 		HWND                                 g_gameWindow = nullptr;
 		HFONT                                g_font = nullptr;
@@ -192,15 +190,9 @@ namespace MusicPlayer::SubtitleOverlay
 			::FillRect(dc, &rect, g_fill ? g_fill : reinterpret_cast<HBRUSH>(::GetStockObject(BLACK_BRUSH)));
 
 			std::string text;
-			bool        isError = false;
 			{
 				std::lock_guard<std::mutex> lock{ g_textLock };
-				if (!g_error.empty() && std::chrono::steady_clock::now() < g_errorUntil) {
-					text = g_error;
-					isError = true;
-				} else {
-					text = g_lyric;
-				}
+				text = g_lyric;
 			}
 			COLORREF color = RGB(240, 232, 214);
 			bool karaoke = false;
@@ -237,10 +229,10 @@ namespace MusicPlayer::SubtitleOverlay
 				for (std::size_t i = 0; i < lines.size(); ++i) {
 					RECT row{ content.left, content.top + static_cast<int>(i) * each,
 						content.right, content.top + static_cast<int>(i + 1) * each };
-					if (karaoke && !isError && i == 0) {
+					if (karaoke && i == 0) {
 						DrawKaraokeLine(dc, row, lines[0], progress, color, g_dim);
 					} else {
-						::SetTextColor(dc, isError ? RGB(240, 150, 120) : color);
+						::SetTextColor(dc, color);
 						::DrawTextW(dc, lines[i].c_str(), static_cast<int>(lines[i].size()), &row,
 							DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP | DT_END_ELLIPSIS);
 					}
@@ -260,17 +252,11 @@ namespace MusicPlayer::SubtitleOverlay
 					return 1;
 				case WM_TIMER:
 					if (a_wparam == kTimerRefresh) {
-						{
-							std::lock_guard<std::mutex> lock{ g_textLock };
-							if (!g_error.empty() && std::chrono::steady_clock::now() >= g_errorUntil) {
-								g_error.clear();
-							}
-						}
 						Reposition();
 						std::string visible;
 						{
 							std::lock_guard<std::mutex> lock{ g_textLock };
-							visible = g_error.empty() ? g_lyric : g_error;
+							visible = g_lyric;
 						}
 						const bool show = g_enabled.load() && !visible.empty();
 						::ShowWindow(a_window, show ? SW_SHOWNOACTIVATE : SW_HIDE);
@@ -316,7 +302,8 @@ namespace MusicPlayer::SubtitleOverlay
 				}
 				::SetLayeredWindowAttributes(g_window, RGB(0, 0, 0), 255, LWA_COLORKEY);
 				Reposition();
-				::SetTimer(g_window, kTimerRefresh, 500, nullptr);
+				// 50ms 重绘：卡拉OK进度逐字渐亮需要比 500ms 更细的刷新粒度。
+				::SetTimer(g_window, kTimerRefresh, 50, nullptr);
 
 				MSG message{};
 				while (::GetMessageW(&message, nullptr, 0, 0) > 0) {
@@ -387,11 +374,9 @@ namespace MusicPlayer::SubtitleOverlay
 		g_lyric = std::string{ a_utf8 };
 	}
 
-	void SetError(std::string_view a_utf8)
+	// 错误提示已移至播放器面板，字幕层只显示歌词；保留符号兼容，调用为空操作。
+	void SetError(std::string_view)
 	{
-		std::lock_guard<std::mutex> lock{ g_textLock };
-		g_error = std::string{ a_utf8 };
-		g_errorUntil = std::chrono::steady_clock::now() + std::chrono::seconds{ 15 };
 	}
 
 	void SetEnabled(bool a_enabled)
